@@ -10,6 +10,22 @@
   var IMG_PREFIX = 'kiosk-img-';
   var DENOMS = [5000, 2000, 1000, 500, 200, 100, 50, 20, 10, 5, 2, 1];
   var COLORS = ['#1f6f5c', '#8a4b2a', '#b03a48', '#3f5fa8', '#7a4ea0', '#c27c0e', '#2a7f8a', '#5b6b2a'];
+  var SEED_VERSION = 3;
+  // Mitgelieferte Produkte mit Foto (Fotos: Open Food Facts, CC BY-SA). Preise = Vorschlag, im Admin änderbar.
+  var CATALOG = [
+    { name: 'Duplo', price: 50, pic: 'images/duplo.jpg', color: '#8a4b2a' },
+    { name: 'Kinder Riegel', price: 50, pic: 'images/kinder-riegel.jpg', color: '#3f5fa8' },
+    { name: 'Kinder Bueno', price: 100, pic: 'images/kinder-bueno.jpg', color: '#b03a48' },
+    { name: 'Hanuta', price: 60, pic: 'images/hanuta.jpg', color: '#c27c0e' },
+    { name: 'Zuckerwaffeln', price: 50, pic: 'images/zuckerwaffeln.jpg', color: '#c27c0e' },
+    { name: 'ja! Schoko-Drink', price: 100, pic: 'images/ja-schoko-drink.jpg', color: '#5b6b2a' },
+    { name: 'Aqua Mia Classic', price: 50, pic: 'images/aqua-mia-classic.jpg', color: '#2a7f8a' },
+    { name: 'Aqua Mia Medium', price: 50, pic: 'images/aqua-mia-medium.jpg', color: '#2a7f8a' },
+    { name: 'Aqua Mia Still', price: 50, pic: 'images/aqua-mia-still.jpg', color: '#2a7f8a' }
+  ];
+  function fromCatalog(c) {
+    return { id: uid(), name: c.name, price: c.price, stock: 0, active: true, color: c.color, pic: c.pic };
+  }
 
   // ------------------------------------------------------------------ Hilfsfunktionen
   function $(sel) { return document.querySelector(sel); }
@@ -49,18 +65,12 @@
   var imgCache = {};
 
   function defaultState() {
-    var seed = [
-      ['Duplo', 50, '#8a4b2a'], ['Kinder Bueno', 100, '#b03a48'], ['Hanuta', 60, '#3f5fa8'],
-      ['Zuckerwaffeln', 50, '#c27c0e'], ['Schokoriegel', 80, '#7a4ea0'], ['Schokodrink', 120, '#5b6b2a'],
-      ['Wasser', 80, '#2a7f8a']
-    ];
     return {
       v: 1,
       pin: '1234',
       settings: { requireStockCount: true, showDiffToSellers: false, lowStock: 5 },
-      products: seed.map(function (s) {
-        return { id: uid() + s[0].length, name: s[0], price: s[1], stock: 0, active: true, color: s[2] };
-      }),
+      seed: SEED_VERSION,
+      products: CATALOG.map(fromCatalog),
       shift: null,
       shifts: [],
       sales: [],
@@ -80,8 +90,14 @@
   }
   function normalize() {
     var d = defaultState();
+    var oldSeed = state.seed || 1;
     for (var k in d) if (!(k in state)) state[k] = d[k];
     for (var s in d.settings) if (!(s in state.settings)) state.settings[s] = d.settings[s];
+    // Alte Start-Produkte (ohne Fotos) ersetzen, solange noch nie verkauft wurde
+    if (oldSeed < SEED_VERSION) {
+      if (!state.sales.length && !state.shifts.length && !state.shift) state.products = d.products;
+      state.seed = SEED_VERSION;
+    }
   }
 
   var saveFailedShown = false;
@@ -126,8 +142,9 @@
   function sellable() { return state.products.filter(function (p) { return p.active && !p.deleted; }); }
   function listed() { return state.products.filter(function (p) { return !p.deleted; }); }
 
+  function picSrc(p) { return getImg(p.id) || p.pic || null; }
   function picHtml(p) {
-    var img = getImg(p.id);
+    var img = picSrc(p);
     if (img) return '<img src="' + img + '" alt="">';
     return '<div class="ph" style="background:' + esc(p.color || COLORS[0]) + '">' + esc(initials(p.name)) + '</div>';
   }
@@ -661,6 +678,7 @@
   function adminProducts() {
     var prods = listed();
     return '<div class="card"><div style="display:flex;align-items:center;margin-bottom:10px"><h2 style="flex:1;margin:0">Produkte & Preise</h2>' +
+      '<button class="btn" data-a="prod-catalog" style="margin-right:8px">📦 Aus Katalog</button>' +
       '<button class="btn primary" data-a="prod-new">＋ Neues Produkt</button></div>' +
       (prods.length ? '<table class="list"><tr><th></th><th>Name</th><th class="r">Preis</th><th class="r">Lager</th><th>Status</th><th></th></tr>' +
         prods.map(function (p, i) {
@@ -682,7 +700,7 @@
     var d = {
       name: p ? p.name : '', price: p ? p.price : 0, stock: p ? p.stock : 0,
       active: p ? p.active : true, color: p ? p.color : COLORS[Math.floor(Math.random() * COLORS.length)],
-      img: p ? getImg(p.id) : null
+      img: p ? picSrc(p) : null
     };
     var m = {
       wide: true,
@@ -692,7 +710,8 @@
         return '<h2>' + (p ? 'Produkt bearbeiten' : 'Neues Produkt') + '</h2>' +
           '<div style="display:flex"><div style="flex:0 0 150px;margin-right:16px">' +
           '<div class="tile" style="pointer-events:none"><div class="pic">' + prev + '</div></div>' +
-          '<button class="btn block small" style="margin-top:8px" data-a="img">📷 Foto wählen</button>' +
+          '<button class="btn block small" style="margin-top:8px" data-a="img">📷 Foto / Kamera</button>' +
+          '<button class="btn block small" style="margin-top:6px" data-a="web">🔎 Foto im Internet</button>' +
           (d.img ? '<button class="btn block small" style="margin-top:6px" data-a="rot">↻ Drehen</button>' +
             '<button class="btn block small" style="margin-top:6px" data-a="noimg">Foto entfernen</button>' : '') +
           '</div><div style="flex:1;min-width:0">' +
@@ -715,6 +734,7 @@
           pendingImage = function (data) { d.img = data; renderModal(); };
           var inp = $('#file-image'); inp.value = ''; inp.click();
         },
+        web: function () { webImageSearch(d.name, function (data, name) { d.img = data; if (!String(d.name || '').trim() && name) d.name = name; renderModal(); }); },
         rot: function () { rotateImage(d.img, function (data) { d.img = data; renderModal(); }); },
         noimg: function () { d.img = null; renderModal(); },
         price: function () { numpad({ title: 'Preis', money: true, value: d.price, onOk: function (v) { d.price = v; renderModal(); } }); },
@@ -744,12 +764,125 @@
             if (target.price !== d.price) logMove({ type: 'price', pid: target.id, from: target.price, to: d.price });
             target.name = name; target.price = d.price; target.active = d.active; target.color = d.color;
           }
-          if (d.img !== getImg(target.id)) setImg(target.id, d.img);
+          if (!d.img) { target.pic = null; setImg(target.id, null); }
+          else if (d.img === target.pic) setImg(target.id, null);
+          else if (d.img !== getImg(target.id)) setImg(target.id, d.img);
           save(); closeModal(); render(); toast('Gespeichert', 'ok');
         }
       }
     };
     openModal(m);
+  }
+
+  function catalogPicker() {
+    openModal({
+      wide: true,
+      render: function () {
+        var have = {};
+        listed().forEach(function (p) { have[p.name.toLowerCase()] = true; });
+        return '<h2>📦 Produkt aus Katalog hinzufügen</h2>' +
+          '<p class="muted" style="margin-top:-6px">Antippen zum Hinzufügen. Preis und Bestand danach prüfen.</p>' +
+          '<div class="grid">' + CATALOG.map(function (c, i) {
+            var exists = have[c.name.toLowerCase()];
+            return '<div class="tile' + (exists ? ' empty' : '') + '" data-a="pick" data-i="' + i + '">' +
+              '<div class="pic"><img src="' + c.pic + '" alt=""></div><div class="name">' + esc(c.name) + '</div>' +
+              '<div class="stock">' + (exists ? 'schon vorhanden' : eur(c.price)) + '</div></div>';
+          }).join('') + '</div>' +
+          '<div style="margin-top:14px"><button class="btn block" data-a="close">Fertig</button></div>';
+      },
+      on: {
+        pick: function (el) {
+          var c = CATALOG[+el.getAttribute('data-i')];
+          state.products.push(fromCatalog(c));
+          save(); render(); renderModal(); toast(c.name + ' hinzugefügt', 'ok');
+        },
+        close: function () { closeModal(); }
+      }
+    });
+  }
+
+  // Produktfotos aus der freien Datenbank Open Food Facts suchen
+  function webImageSearch(query, onPick) {
+    var d = { q: query || '' };
+    var st = { loading: false, error: '', results: null, picking: false };
+    function run() {
+      var q = String(d.q || '').trim();
+      if (!q) { toast('Bitte einen Suchbegriff eingeben', 'bad'); return; }
+      st.loading = true; st.error = ''; st.results = null; renderModal();
+      var url = 'https://world.openfoodfacts.org/cgi/search.pl?search_simple=1&json=1&page_size=24' +
+        '&fields=product_name,brands,quantity,image_front_small_url,image_front_url&search_terms=' + encodeURIComponent(q);
+      var tries = 0;
+      (function attempt() {
+        tries++;
+        fetch(url).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }).then(function (j) {
+          st.loading = false;
+          st.results = (j.products || []).filter(function (p) { return p.image_front_small_url && p.image_front_url; });
+          if (m === topModal()) renderModal();
+        }).catch(function () {
+          if (tries < 6) { setTimeout(attempt, 800 * tries); return; }
+          st.loading = false;
+          st.error = navigator.onLine === false ? 'Keine Internetverbindung.' : 'Die Foto-Datenbank antwortet gerade nicht. Bitte gleich nochmal versuchen.';
+          if (m === topModal()) renderModal();
+        });
+      })();
+    }
+    var m = {
+      wide: true,
+      data: d,
+      focus: 'input[data-bind="q"]',
+      render: function () {
+        var body;
+        if (st.picking) body = '<p class="muted" style="text-align:center;padding:30px">Foto wird geladen…</p>';
+        else if (st.loading) body = '<p class="muted" style="text-align:center;padding:30px">Suche läuft…</p>';
+        else if (st.error) body = '<p class="minus" style="text-align:center;padding:20px">' + esc(st.error) + '</p>';
+        else if (st.results && !st.results.length) body = '<p class="muted" style="text-align:center;padding:20px">Nichts gefunden. Probier einen anderen Begriff (z. B. Marke + Produkt).</p>';
+        else if (st.results) body = '<div class="grid">' + st.results.map(function (p, i) {
+          return '<div class="tile" data-a="pick" data-i="' + i + '"><div class="pic"><img src="' + esc(p.image_front_small_url) + '" alt="" style="object-fit:contain;background:#fff"></div>' +
+            '<div class="name">' + esc(p.product_name || '?') + '</div><div class="stock">' + esc([p.brands, p.quantity].filter(Boolean).join(' · ')) + '</div></div>';
+        }).join('') + '</div>';
+        else body = '<p class="muted">Gib z. B. „Duplo“ oder „ja Mineralwasser“ ein. Die Fotos kommen aus der freien Datenbank Open Food Facts und werden danach auf dem Gerät gespeichert (funktioniert dann auch offline).</p>';
+        return '<h2>🔎 Foto im Internet suchen</h2>' +
+          '<div style="display:flex;margin-bottom:12px"><input type="text" data-bind="q" value="' + esc(d.q) + '" autocomplete="off" placeholder="Produkt suchen" ' +
+          'style="flex:1;padding:12px;border-radius:10px;border:2px solid #d9dfdc;font-size:18px;margin-right:8px">' +
+          '<button class="btn primary" data-a="search">Suchen</button></div>' + body +
+          '<div style="margin-top:14px"><button class="btn block" data-a="close">Abbrechen</button></div>';
+      },
+      on: {
+        search: run,
+        pick: function (el) {
+          var p = st.results[+el.getAttribute('data-i')];
+          st.picking = true; renderModal();
+          var img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = function () {
+            var data;
+            try { data = fitImage(img); } catch (e) { data = null; }
+            st.picking = false;
+            if (!data) { st.error = 'Dieses Foto lässt sich nicht speichern. Bitte ein anderes nehmen.'; renderModal(); return; }
+            closeModal();
+            onPick(data, p.product_name);
+          };
+          img.onerror = function () { st.picking = false; st.error = 'Foto konnte nicht geladen werden.'; renderModal(); };
+          img.src = p.image_front_url;
+        },
+        close: function () { closeModal(); }
+      },
+      submit: run
+    };
+    openModal(m);
+    if (d.q) run();
+  }
+
+  // Ganzes Produkt zeigen (nicht abschneiden), weißer Rand
+  function fitImage(img) {
+    var c = document.createElement('canvas');
+    c.width = 400; c.height = 320;
+    var ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    var sc = Math.min(c.width * 0.9 / img.width, c.height * 0.9 / img.height);
+    var w = img.width * sc, h = img.height * sc;
+    ctx.drawImage(img, (c.width - w) / 2, (c.height - h) / 2, w, h);
+    return c.toDataURL('image/jpeg', 0.78);
   }
 
   // Bild verkleinern (spart Speicher und bleibt flüssig)
@@ -1045,6 +1178,7 @@
     'tab': function (el) { ui.adminTab = el.getAttribute('data-tab'); render(); },
     'shift-detail': function (el) { shiftDetail(el.getAttribute('data-id')); },
     'prod-new': function () { productEditor(null); },
+    'prod-catalog': function () { catalogPicker(); },
     'prod-edit': function (el) { productEditor(el.getAttribute('data-id')); },
     'prod-up': function (el) { moveProduct(el.getAttribute('data-id'), -1); },
     'prod-down': function (el) { moveProduct(el.getAttribute('data-id'), 1); },
@@ -1143,6 +1277,12 @@
     var m = topModal();
     if (m && m.data && $('#modal').contains(e.target)) m.data[k] = e.target.value;
     else if (ui.flow) ui.flow[k] = e.target.value;
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.keyCode !== 13) return;
+    var m = topModal();
+    if (m && m.submit && $('#modal').contains(e.target)) { e.preventDefault(); m.submit(); }
   });
 
   $('#file-image').addEventListener('change', function () {
