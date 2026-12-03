@@ -1,8 +1,9 @@
 // Offline-Cache: App startet sofort aus dem Speicher, Updates werden im Hintergrund geladen.
-var CACHE = 'kiosk-v4';
+var CACHE = 'kiosk-v5';
 var FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
   'images/duplo.jpg', 'images/kinder-riegel.jpg', 'images/kinder-bueno.jpg', 'images/hanuta.jpg', 'images/zuckerwaffeln.jpg',
-  'images/ja-schoko-drink.jpg', 'images/aqua-mia-classic.jpg', 'images/aqua-mia-medium.jpg', 'images/aqua-mia-still.jpg'];
+  'images/ja-schoko-drink.jpg', 'images/aqua-mia-classic.jpg', 'images/aqua-mia-medium.jpg', 'images/aqua-mia-still.jpg',
+  'fonts/outfit-400.woff2', 'fonts/outfit-600.woff2', 'fonts/outfit-800.woff2'];
 
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(FILES); }).then(function () { return self.skipWaiting(); }));

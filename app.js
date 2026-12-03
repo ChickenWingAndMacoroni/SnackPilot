@@ -1,5 +1,5 @@
 /*
- * Schulkiosk – Kassen-App
+ * SnackPilot – Kassen-App für den Schulkiosk
  * Läuft komplett offline im Browser des iPads. Alle Daten bleiben im iPad (localStorage).
  * Bewusst in einfachem JavaScript geschrieben, damit es auch auf älteren iPads (iOS 12+) flüssig läuft.
  */
@@ -109,7 +109,7 @@
     } catch (e) {
       if (!saveFailedShown) {
         saveFailedShown = true;
-        alert('ACHTUNG: Speicher ist voll – Daten konnten nicht gespeichert werden!\nBitte Lehrer holen: Admin → Einstellungen → Backup machen und alte Verkäufe löschen.');
+        alert('ACHTUNG: Speicher ist voll – Daten konnten nicht gespeichert werden!\nBitte Herrn Putz holen: Admin → Einstellungen → Backup machen und alte Verkäufe löschen.');
       }
       return false;
     }
@@ -283,15 +283,15 @@
   }
 
   function topBar(info, buttons) {
-    return '<div class="top"><h1>🍫 Schulkiosk</h1><div class="info">' + info + '</div>' + buttons + '</div>';
+    return '<div class="top"><h1>⚡ <span class="logo">SnackPilot</span></h1><div class="info">' + info + '</div>' + buttons + '</div>';
   }
 
   // ---------- Keine Schicht offen
   function renderNoShift() {
     var last = state.shifts[state.shifts.length - 1];
     return topBar('Keine Schicht offen', '<button class="btn light small" data-a="admin">🔒 Admin</button>') +
-      '<div class="page"><div class="center-box card" style="text-align:center">' +
-      '<h2 style="font-size:26px">Willkommen am Kiosk!</h2>' +
+      '<div class="page"><div class="center-box card hero" style="text-align:center">' +
+      '<h2>Willkommen am <span class="glow-word">Kiosk</span>! 👋</h2>' +
       '<p class="muted">Bevor verkauft wird, muss eine Schicht gestartet werden.<br>Dabei wird das Geld in der Kasse gezählt.</p>' +
       '<button class="btn primary big block" data-a="start-shift">▶ Schicht starten</button>' +
       (last ? '<p class="muted" style="margin-top:16px">Letzte Schicht: ' + esc(last.sellers) + ', ' + fmtDT(last.end) + '</p>' : '') +
@@ -312,7 +312,7 @@
         '<div class="stock ' + cls + '">' + (p.stock <= 0 ? 'Leer' : 'Lager: ' + p.stock) + '</div>' +
         '<div class="badge hidden"></div></div>';
     }).join('');
-    if (!prods.length) tiles = '<div class="card">Noch keine Produkte. Der Lehrer kann sie im Admin-Bereich anlegen.</div>';
+    if (!prods.length) tiles = '<div class="card">Noch keine Produkte. Herr Putz kann sie im Admin-Bereich anlegen.</div>';
     return topBar('👤 ' + esc(sh.sellers) + ' · seit ' + fmtTime(sh.start),
       '<button class="btn light small" data-a="end-shift">⏹ Schicht beenden</button>' +
       '<button class="btn light small" data-a="admin">🔒 Admin</button>') +
@@ -383,7 +383,7 @@
       render: function () {
         var diff = given - total;
         var box = given === 0
-          ? '<div class="change" style="background:#f4f6f5;color:#66716d">Wie viel Geld hat der Kunde gegeben?</div>'
+          ? '<div class="change">Wie viel Geld hat der Kunde gegeben?</div>'
           : (diff >= 0
             ? '<div class="change ok">Rückgeld<span class="big">' + eur(diff) + '</span></div>'
             : '<div class="change bad">Es fehlen noch<span class="big">' + eur(-diff) + '</span></div>');
@@ -485,7 +485,7 @@
     var rows = sellable().map(function (p) {
       var v = f.stock[p.id];
       return '<tr><td><div class="thumb">' + picHtml(p) + '</div></td><td><b>' + esc(p.name) + '</b></td>' +
-        '<td class="r" style="width:170px"><button class="numbox" style="text-align:center' + (v == null ? ';border-color:#c77700' : '') + '" data-a="stockcount" data-id="' + p.id + '">' +
+        '<td class="r" style="width:170px"><button class="numbox' + (v == null ? ' pending' : '') + '" style="text-align:center" data-a="stockcount" data-id="' + p.id + '">' +
         (v == null ? 'Zählen…' : v + ' Stück') + '</button></td></tr>';
     }).join('');
     var missing = sellable().filter(function (p) { return f.stock[p.id] == null; }).length;
@@ -503,7 +503,7 @@
     if (state.settings.showDiffToSellers) {
       body += '<p>Verkauft: <b>' + eur(sh.revenue) + '</b><br>Kassen-Differenz: <b class="' + (sh.diff < 0 ? 'minus' : sh.diff > 0 ? 'plus' : '') + '">' + signedEur(sh.diff) + '</b></p>';
     } else {
-      body += '<p class="muted">Das Ergebnis sieht der Lehrer im Admin-Bereich.</p>';
+      body += '<p class="muted">Das Ergebnis sieht Herr Putz im Admin-Bereich.</p>';
     }
     return topBar('', '') + '<div class="page"><div class="center-box card" style="text-align:center">' + body +
       '<button class="btn primary big block" data-a="home">OK</button></div></div>';
@@ -573,8 +573,8 @@
     }).join('') + '</div>';
     var body = { overview: adminOverview, products: adminProducts, stock: adminStock, shifts: adminShifts, sales: adminSales, settings: adminSettings }[ui.adminTab]();
     var pinWarn = state.pin === '1234'
-      ? '<div class="card" style="background:#fbecd2"><b>⚠ Die PIN ist noch 1234.</b> Bitte unter „Einstellungen“ ändern, sonst kommen Schüler in den Admin-Bereich.</div>' : '';
-    return topBar('Admin-Bereich (Lehrer)', '<button class="btn light small" data-a="admin-exit">🔓 Sperren & zurück</button>') +
+      ? '<div class="card warnbox"><b>⚠ Die PIN ist noch 1234.</b> Bitte unter „Einstellungen“ ändern, sonst kommen Schüler in den Admin-Bereich.</div>' : '';
+    return topBar('Admin-Bereich (Herr Putz)', '<button class="btn light small" data-a="admin-exit">🔓 Sperren & zurück</button>') +
       tabs + '<div class="page">' + pinWarn + body + '</div>';
   }
 
@@ -651,7 +651,7 @@
       (sh.startExpected != null && sh.startExpected !== sh.startCash
         ? '<tr><td>⚠ Laut letzter Schicht hätten es sein müssen</td><td class="r">' + eur(sh.startExpected) + ' ' + diffPill(sh.startCash - sh.startExpected) + '</td></tr>' : '') +
       '<tr><td>+ Verkäufe (' + sh.count + ')</td><td class="r">' + eur(sh.revenue) + '</td></tr>' +
-      (sh.cash || []).map(function (c) { return '<tr><td>' + (c.amt < 0 ? '− Entnahme' : '+ Einlage') + ' (Lehrer) ' + fmtTime(c.t) + '</td><td class="r">' + eur(c.amt) + '</td></tr>'; }).join('') +
+      (sh.cash || []).map(function (c) { return '<tr><td>' + (c.amt < 0 ? '− Entnahme' : '+ Einlage') + ' (Herr Putz) ' + fmtTime(c.t) + '</td><td class="r">' + eur(c.amt) + '</td></tr>'; }).join('') +
       '<tr><td><b>= Soll in der Kasse</b></td><td class="r"><b>' + eur(sh.expected) + '</b></td></tr>' +
       '<tr><td><b>Gezählt am Ende</b></td><td class="r"><b>' + eur(sh.counted) + '</b></td></tr>' +
       '<tr><td><b>Differenz</b></td><td class="r">' + diffPill(sh.diff) + '</td></tr>' +
@@ -719,7 +719,7 @@
           '<div class="field"><label>Preis</label><button class="numbox" data-a="price">' + eur(d.price) + '</button></div>' +
           (p ? '' : '<div class="field"><label>Anfangs-Bestand im Lager</label><button class="numbox" data-a="stock">' + d.stock + ' Stück</button></div>') +
           '<div class="field"><label>Farbe (wenn kein Foto)</label><div class="btn-row">' + COLORS.map(function (c) {
-            return '<button class="btn" data-a="color" data-c="' + c + '" style="width:44px;height:44px;padding:0;background:' + c + ';' + (c === d.color ? 'box-shadow:0 0 0 3px #1d2422' : '') + '"></button>';
+            return '<button class="btn swatch' + (c === d.color ? ' sel' : '') + '" data-a="color" data-c="' + c + '" style="background:' + c + '"></button>';
           }).join('') + '</div></div>' +
           '<div class="field"><label>Status</label><button class="btn ' + (d.active ? 'ok' : '') + '" data-a="active">' + (d.active ? '✔ Wird verkauft' : 'Ausgeblendet (nicht im Verkauf)') + '</button></div>' +
           '</div></div>' +
@@ -843,7 +843,7 @@
         else body = '<p class="muted">Gib z. B. „Duplo“ oder „ja Mineralwasser“ ein. Die Fotos kommen aus der freien Datenbank Open Food Facts und werden danach auf dem Gerät gespeichert (funktioniert dann auch offline).</p>';
         return '<h2>🔎 Foto im Internet suchen</h2>' +
           '<div style="display:flex;margin-bottom:12px"><input type="text" data-bind="q" value="' + esc(d.q) + '" autocomplete="off" placeholder="Produkt suchen" ' +
-          'style="flex:1;padding:12px;border-radius:10px;border:2px solid #d9dfdc;font-size:18px;margin-right:8px">' +
+          'class="search-input">' +
           '<button class="btn primary" data-a="search">Suchen</button></div>' + body +
           '<div style="margin-top:14px"><button class="btn block" data-a="close">Abbrechen</button></div>';
       },
@@ -953,7 +953,7 @@
   function adminSales() {
     var list = state.sales.slice(-150).reverse();
     return '<div class="card"><h2>Verkäufe (die letzten 150)</h2>' +
-      '<p class="muted" style="margin-top:-6px">Falsch gebuchte Verkäufe kann nur der Lehrer stornieren. Die Ware wird dann wieder ins Lager gebucht.</p>' +
+      '<p class="muted" style="margin-top:-6px">Falsch gebuchte Verkäufe kann nur Herr Putz stornieren. Die Ware wird dann wieder ins Lager gebucht.</p>' +
       (list.length ? '<table class="list"><tr><th>Zeit</th><th>Artikel</th><th class="r">Summe</th><th class="r">Gegeben</th><th></th></tr>' +
         list.map(function (s) {
           return '<tr' + (s.voided ? ' style="opacity:.45;text-decoration:line-through"' : '') + '><td style="white-space:nowrap"><small>' + fmtDT(s.t) + '</small></td><td>' +
@@ -1014,7 +1014,7 @@
       '<div class="btn-row"><button class="btn" data-a="purge">Verkäufe älter als 90 Tage löschen</button></div></div>' +
 
       '<div class="card"><h2>Gefahrenzone</h2><button class="btn bad" data-a="reset">Alles löschen & neu anfangen</button></div>' +
-      '<p class="muted" style="text-align:center">Schulkiosk-App · Version 1.0</p>';
+      '<p class="muted" style="text-align:center">SnackPilot · Version 2.0</p>';
   }
 
   function cashMove(sign) {
