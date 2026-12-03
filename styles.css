@@ -208,3 +208,32 @@ table.list td.r, table.list th.r { text-align: right; }
 }
 .toast.bad { background: var(--bad); }
 .toast.ok { background: var(--ok); }
+
+/* ---------- Handy (schmale Bildschirme) ---------- */
+@media (max-width: 600px) {
+  body { font-size: 16px; }
+  .top { padding-left: 10px; padding-right: 10px; }
+  .top h1 { font-size: 17px; margin-right: 8px; }
+  .top .info { font-size: 13px; }
+  .top .btn.small { padding: 8px 10px; font-size: 14px; }
+  .grid-scroll { padding: 8px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); grid-gap: 8px; }
+  .tile .pic { padding-top: 62%; }
+  .ph { font-size: 26px; }
+  .tile .name { font-size: 14px; height: 38px; padding-top: 6px; }
+  .tile .price { font-size: 16px; }
+  .tile .stock { font-size: 12px; padding-bottom: 6px; }
+  .tile .badge { min-width: 28px; height: 28px; line-height: 28px; font-size: 15px; }
+  .page { padding: 10px; }
+  .card { padding: 12px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table.list td, table.list th { padding: 8px 5px; }
+  table.list td.r, table.list th.r { white-space: nowrap; }
+  .modal-wrap { padding: 8px; }
+  .modal { padding: 14px; }
+  .np button { height: 56px; }
+  .np-display { font-size: 30px; min-height: 58px; }
+  .change .big { font-size: 36px; }
+}
+@media (max-width: 420px) {
+  .top h1 { display: none; }
+}
