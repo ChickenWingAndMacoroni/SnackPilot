@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Kiosk">
+<meta name="theme-color" content="#1f6f5c">
+<title>Schulkiosk</title>
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app"></div>
+<div id="modal" class="modal-wrap hidden"></div>
+<div id="toast" class="toast hidden"></div>
+<input type="file" id="file-image" accept="image/*" class="hidden">
+<input type="file" id="file-backup" accept=".json,application/json,text/plain" class="hidden">
+<script src="app.js"></script>
+</body>
+</html>
