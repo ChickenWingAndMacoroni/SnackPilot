@@ -19,4 +19,4 @@ Im Admin-Bereich unter **Produkte & Preise**:
 - **＋ Neues Produkt:** Name und Preis eintragen. Das Foto kommt von der iPad-Kamera oder über **🔎 Foto im Internet** (Suche in Open Food Facts, braucht Internet). Das Foto wird danach auf dem Gerät gespeichert.
 
 ## Bildnachweis
-Die Produktfotos in `images/` stammen von [Open Food Facts](https://world.openfoodfacts.org) und stehen unter der Lizenz [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/deed.de). Sie wurden verkleinert. Ausnahme: Das Foto `aqua-mia-still.jpg` wurde vom Projekt selbst bereitgestellt.
+Die Produktfotos in `images/` stammen von [Open Food Facts](https://world.openfoodfacts.org) und stehen unter der Lizenz [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/deed.de). Sie wurden verkleinert. Ausnahme: Die Wasser-Fotos `aqua-mia-*.jpg` wurden vom Projekt selbst bereitgestellt.
