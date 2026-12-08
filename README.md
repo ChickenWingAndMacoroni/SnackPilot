@@ -1,4 +1,6 @@
-# ⚡ SnackPilot
+# ⚡ SnackPilot – gesicherte Version 2
+
+> **Rückweg:** Dieser Zweig enthält die alte Version 2, so wie sie vor dem Update auf Version 3 lief. Falls ein Update Probleme macht: auf GitHub **Settings → Pages → Branch** auf `version-2` stellen und speichern. Nach etwa einer Minute die App auf dem iPad einmal öffnen, komplett schließen und neu öffnen. Die Daten auf dem iPad bleiben dabei erhalten. Zurück zur neuen Version: Branch wieder auf `ccr-c3c48a93-uehtq5` stellen.
 
 Kassen-App für den Schulkiosk im Dark-Neon-Look. Sie läuft offline auf dem iPad, und alle Daten bleiben auf dem Gerät.
 
