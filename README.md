@@ -26,6 +26,9 @@ Die Checkliste **„Erste Schritte“** in der Admin-Übersicht führt durch die
 2. Teilen-Symbol → **„Zum Home-Bildschirm“**.
 3. Die App ab jetzt nur noch über das Symbol auf dem Home-Bildschirm öffnen.
 
+## Falls ein Update Probleme macht
+Der Zweig `version-2` enthält die Version vor dem Update. Zum Zurückschalten auf GitHub **Settings → Pages → Branch** auf `version-2` stellen und speichern. Nach etwa einer Minute die App auf dem iPad einmal öffnen, komplett schließen und neu öffnen. Die Daten auf dem iPad bleiben erhalten. Zurück zur neuen Version: Branch wieder auf `ccr-c3c48a93-uehtq5` stellen.
+
 ## Produkte hinzufügen
 Im Admin-Bereich unter **Produkte & Preise**:
 - **📦 Aus Katalog:** Mitgelieferte Produkte mit Foto, ein Tipp zum Hinzufügen.
