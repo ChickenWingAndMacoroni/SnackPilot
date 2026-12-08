@@ -1,10 +1,10 @@
 # ⚡ SnackPilot
 
-Kassen-App für den Schulkiosk im Dark-Neon-Look. Sie läuft offline auf dem iPad, und alle Daten bleiben auf dem Gerät.
+Kassen-App für den Schulkiosk im Clean-Glass-Look. Sie läuft offline auf dem iPad, und alle Daten bleiben auf dem Gerät.
 
 - **Verkauf:** Produkte antippen, Menge per Ziffernblock, Rückgeld wird berechnet.
 - **Schichten:** Beim Start und am Ende wird das Geld gezählt, am Ende auch das Lager. Die App vergleicht das mit den Verkäufen und zeigt fehlendes Geld oder fehlende Ware.
-- **Admin (Lehrer, PIN):** Produkte, Preise und Fotos verwalten, Lager auffüllen und korrigieren, Schicht-Berichte ansehen, Verkäufe stornieren, Backup erstellen.
+- **Admin (Herr Putz, PIN):** Produkte, Preise und Fotos verwalten, Lager auffüllen und korrigieren, Schicht-Berichte ansehen, Verkäufe stornieren, Backup erstellen.
 
 Start-PIN: `1234` (bitte sofort ändern).
 
@@ -21,12 +21,25 @@ Start-PIN: `1234` (bitte sofort ändern).
 
 Die Checkliste **„Erste Schritte“** in der Admin-Übersicht führt durch die Einrichtung: PIN, Pausenzeiten, Lager, Einkaufspreise, Übungsmodus und erstes Backup.
 
+## Design und Effekte
+Dunkles Glas-Design mit leuchtendem Hintergrund. Beim Antippen leuchtet der Knopf an der berührten Stelle auf, Produkte fliegen in den Warenkorb, die Summe rollt neu ein, und nach jedem Verkauf erscheint ein Haken. Die Markierung unter den Admin-Tabs gleitet mit, und die Diagramme wachsen beim Öffnen.
+
+Unter **Admin → Einstellungen → ✨ Effekte** gibt es vier Stufen:
+- **Automatisch** (Standard): Die App misst beim ersten Start, wie schnell das Gerät ist, und merkt sich das. Ruckelt es später während der Effekte zweimal hintereinander, schaltet sie von selbst auf „Sparsam“. „Automatisch“ erneut antippen misst neu.
+- **Voll:** alle Effekte, auch Unschärfe hinter Fenstern und bewegter Hintergrund.
+- **Sparsam:** nur leichte Effekte, ohne Unschärfe und Flug-Animation.
+- **Aus:** keine Bewegung. Ist am Gerät „Bewegung reduzieren“ eingeschaltet, wählt „Automatisch“ das von selbst.
+
+Die Effekte laufen abgeschirmt: Selbst wenn ein Effekt einen Fehler hat, verkauft die Kasse ganz normal weiter.
+
 ## Auf dem iPad installieren
 1. Die Seite in **Safari** öffnen.
 2. Teilen-Symbol → **„Zum Home-Bildschirm“**.
 3. Die App ab jetzt nur noch über das Symbol auf dem Home-Bildschirm öffnen.
 
 ## Falls ein Update Probleme macht
+Ruckelt die App, zuerst **Admin → Einstellungen → ✨ Effekte** auf „Sparsam“ oder „Aus“ stellen.
+
 Der Zweig `version-2` enthält die Version vor dem Update. Zum Zurückschalten auf GitHub **Settings → Pages → Branch** auf `version-2` stellen und speichern. Nach etwa einer Minute die App auf dem iPad einmal öffnen, komplett schließen und neu öffnen. Die Daten auf dem iPad bleiben erhalten. Zurück zur neuen Version: Branch wieder auf `ccr-c3c48a93-uehtq5` stellen.
 
 ## Produkte hinzufügen

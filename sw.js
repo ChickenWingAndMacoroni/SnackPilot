@@ -1,7 +1,7 @@
 // Offline-Cache: Die App startet aus dem Speicher und läuft ohne Internet.
 // Updates kommen immer als komplettes Paket (neue CACHE-Version), nie halb.
-var CACHE = 'kiosk-v6';
-var FILES = ['./', 'index.html', 'styles.css', 'logic.js', 'app.js', 'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
+var CACHE = 'kiosk-v7';
+var FILES = ['./', 'index.html', 'styles.css', 'logic.js', 'fx.js', 'app.js', 'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
   'images/duplo.jpg', 'images/kinder-riegel.jpg', 'images/kinder-bueno.jpg', 'images/hanuta.jpg', 'images/zuckerwaffeln.jpg',
   'images/ja-schoko-drink.jpg', 'images/aqua-mia-classic.jpg', 'images/aqua-mia-medium.jpg', 'images/aqua-mia-still.jpg',
   'fonts/outfit-400.woff2', 'fonts/outfit-600.woff2', 'fonts/outfit-800.woff2'];

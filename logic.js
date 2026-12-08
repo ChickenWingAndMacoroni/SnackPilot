@@ -268,6 +268,22 @@
     return { max: Math.ceil(max / step) * step, step: step };
   }
 
+  // ---------------------------------------------------------------- Effekte (Design)
+  // Typische Zeit pro Bild in ms (Median, damit einzelne Ruckler nicht zählen)
+  function frameMedian(list) {
+    if (!list || !list.length) return null;
+    var a = list.slice().sort(function (x, y) { return x - y; });
+    var mid = Math.floor(a.length / 2);
+    return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+  }
+  // Effekt-Stufe: von Hand gewählt gilt immer; automatisch nach gemessener Bildzeit
+  function fxLevel(setting, frameMs, reducedMotion) {
+    if (setting === 'full' || setting === 'lite' || setting === 'off') return setting;
+    if (reducedMotion) return 'off';
+    if (frameMs == null) return 'lite';
+    return frameMs <= 20 ? 'full' : 'lite';
+  }
+
   return {
     DAY: DAY, pad: pad, dayKey: dayKey, weekKey: weekKey, parseHM: parseHM,
     breakIndex: breakIndex, salesInRange: salesInRange, rangeStart: rangeStart, statsFor: statsFor,
@@ -275,6 +291,7 @@
     cancelSummary: cancelSummary, shiftSummary: shiftSummary, spotCheck: spotCheck,
     costFromPack: costFromPack, backupDue: backupDue,
     pinStatus: pinStatus, pinFailed: pinFailed, pinSucceeded: pinSucceeded,
-    pruneSnapshots: pruneSnapshots, niceScale: niceScale
+    pruneSnapshots: pruneSnapshots, niceScale: niceScale,
+    frameMedian: frameMedian, fxLevel: fxLevel
   };
 });

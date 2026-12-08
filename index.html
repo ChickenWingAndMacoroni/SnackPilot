@@ -7,7 +7,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="SnackPilot">
-<meta name="theme-color" content="#0a0a13">
+<meta name="theme-color" content="#06070d">
 <title>SnackPilot</title>
 <link rel="apple-touch-icon" href="icons/icon-180.png">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
@@ -15,13 +15,16 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<div id="ambient" aria-hidden="true"><i class="orb o1"></i><i class="orb o2"></i><i class="orb o3"></i></div>
 <div id="coach" class="coach hidden"></div>
 <div id="app"></div>
 <div id="modal" class="modal-wrap hidden"></div>
 <div id="toast" class="toast hidden"></div>
+<div id="fx" aria-hidden="true"></div>
 <input type="file" id="file-image" accept="image/*" class="hidden">
 <input type="file" id="file-backup" accept=".json,application/json,text/plain" class="hidden">
 <script src="logic.js"></script>
+<script src="fx.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

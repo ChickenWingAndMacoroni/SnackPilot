@@ -329,3 +329,26 @@ test('shoppingList: kein Mini-Nachkauf, wenn der Bestand für die Verkaufstage r
   const list2 = L.shoppingList([{ id: 'q', name: 'Q', price: 50, stock: 4, active: true }], sales, { now: at(2026, 12, 18, 12, 0), windowDays: 28, coverDays: 5 });
   assert.equal(list2.items[0].buy, 2);
 });
+
+// ---------------------------------------------------------------- Effekte (Design)
+test('frameMedian: typische Bildzeit, Ausreißer zählen nicht', () => {
+  assert.equal(L.frameMedian([16, 17, 50, 16, 18]), 17);
+  assert.equal(L.frameMedian([20, 10]), 15); // gerade Anzahl: Mittelwert der beiden mittleren
+  assert.equal(L.frameMedian([]), null);
+});
+
+test('fxLevel: Effekt-Stufe nach Einstellung und Gerät', () => {
+  // von Hand gewählt gilt immer
+  assert.equal(L.fxLevel('off', 10, false), 'off');
+  assert.equal(L.fxLevel('lite', 10, false), 'lite');
+  assert.equal(L.fxLevel('full', 40, true), 'full');
+  // automatisch: „weniger Bewegung“ am Gerät eingestellt -> aus
+  assert.equal(L.fxLevel('auto', 16, true), 'off');
+  // noch nicht gemessen -> vorsichtig sparsam
+  assert.equal(L.fxLevel('auto', null, false), 'lite');
+  // flüssig (60 Bilder/s = 16,7 ms) -> volle Effekte, ab über 20 ms pro Bild -> sparsam
+  assert.equal(L.fxLevel('auto', 16.7, false), 'full');
+  assert.equal(L.fxLevel('auto', 20, false), 'full');
+  assert.equal(L.fxLevel('auto', 20.5, false), 'lite');
+  assert.equal(L.fxLevel(undefined, 16, false), 'full'); // alte Daten ohne Einstellung = automatisch
+});

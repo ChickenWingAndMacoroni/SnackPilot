@@ -7,6 +7,8 @@
   'use strict';
 
   var L = window.SnackLogic; // Rechen-Logik aus logic.js (mit Tests)
+  // Effekte aus fx.js – laufen abgeschirmt: Fehlt fx.js oder geht ein Effekt kaputt, verkauft die Kasse ganz normal weiter
+  function fx(name, a, b) { try { var F = window.SnackFX; return F && F[name] ? F[name](a, b) : undefined; } catch (e) { return undefined; } }
   var DATA_KEY = 'kiosk-data-v1';
   var CART_KEY = 'kiosk-cart';
   var AUTO_LOCK_MS = 2 * 60 * 1000;
@@ -74,7 +76,7 @@
       v: 1,
       pin: '1234',
       settings: {
-        requireStockCount: true, showDiffToSellers: false, lowStock: 5, coverDays: 5,
+        requireStockCount: true, showDiffToSellers: false, lowStock: 5, coverDays: 5, fx: 'auto',
         breaks: [{ name: '1. Pause', from: '09:30', to: '09:50' }, { name: '2. Pause', from: '11:20', to: '11:40' }]
       },
       seed: SEED_VERSION,
@@ -187,25 +189,28 @@
   };
 
   // ------------------------------------------------------------------ Toast
-  var toastTimer;
+  var toastTimer, toastFlip = false;
   function toast(msg, kind) {
     var t = $('#toast');
-    t.className = 'toast ' + (kind || '');
+    toastFlip = !toastFlip;
+    t.className = 'toast ' + (kind || '') + (toastFlip ? ' pop' : ' pop2');
     t.textContent = msg;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.className = 'toast hidden'; }, 2200);
   }
 
   // ------------------------------------------------------------------ Modals (Stapel)
-  function openModal(m) { ui.modals.push(m); renderModal(); }
+  var modalEnter = false; // Einblend-Effekt nur beim Öffnen, nicht bei jedem Tippen im Fenster
+  function openModal(m) { ui.modals.push(m); modalEnter = true; renderModal(); }
   function closeModal() { ui.modals.pop(); renderModal(); }
   function topModal() { return ui.modals[ui.modals.length - 1]; }
   function renderModal() {
     var wrap = $('#modal');
     var m = topModal();
     if (!m) { wrap.className = 'modal-wrap hidden'; wrap.innerHTML = ''; coachUpdate(); return; }
-    wrap.className = 'modal-wrap';
-    wrap.innerHTML = '<div class="modal' + (m.wide ? ' wide' : '') + '">' + m.render() + '</div>';
+    if (/hidden/.test(wrap.className)) wrap.className = 'modal-wrap show';
+    wrap.innerHTML = '<div class="modal' + (m.wide ? ' wide' : '') + (modalEnter ? ' enter' : '') + '">' + m.render() + '</div>';
+    modalEnter = false;
     if (m.focus) { var f = wrap.querySelector(m.focus); if (f) f.focus(); }
     coachUpdate();
   }
@@ -282,6 +287,9 @@
   // ------------------------------------------------------------------ Haupt-Rendering
   function render() {
     var app = $('#app');
+    fx('init', state.settings.fx); // macht nur etwas, wenn sich die Einstellung geändert hat
+    var sc = app.querySelector('.page, .grid-scroll'), tb = app.querySelector('.tabs');
+    var keep = { top: sc ? sc.scrollTop : 0, left: tb ? tb.scrollLeft : 0 };
     if (ui.view === 'admin') app.innerHTML = renderAdmin();
     else if (ui.view === 'check') app.innerHTML = renderCheck();
     else if (ui.view === 'start') app.innerHTML = renderStart();
@@ -290,15 +298,43 @@
     else if (!state.shift) app.innerHTML = renderNoShift();
     else { app.innerHTML = renderSell(); updateCart(); }
     if (ui.view === 'admin' && ui.adminTab === 'settings') fillSnapList();
+    afterRender(app, keep);
     coachUpdate();
   }
 
-  function topBar(info, buttons) {
+  // Neuer Bildschirm → einblenden. Gleicher Bildschirm (z. B. nach einem Verkauf) → nichts bewegt sich,
+  // und die Scroll-Position bleibt, wo sie war.
+  var lastScreen = null, lastCharts = null;
+  function afterRender(app, keep) {
+    var key = [ui.view, ui.view === 'admin' ? ui.adminTab : '', state.shift ? 'open' : '', ui.flow && ui.flow.step || '', ui.practice ? 'p' : ''].join('|');
+    var charts = key + '|' + ui.statRange;
+    var main = app.querySelector('.page, .sell'), sc = app.querySelector('.page, .grid-scroll');
+    if (key !== lastScreen) { if (main) main.className += ' enter' + (fx('level') === 'full' ? ' enter-full' : ''); }
+    else {
+      if (sc && keep.top) sc.scrollTop = keep.top;
+      if (charts !== lastCharts && main) main.className += ' grow';
+    }
+    lastScreen = key; lastCharts = charts;
+    var tb = app.querySelector('.tabs'), on = tb && tb.querySelector('.on');
+    if (tb) {
+      if (keep.left) tb.scrollLeft = keep.left;
+      if (on && tb.scrollWidth > tb.clientWidth) { // aktiven Tab sichtbar halten (Handy)
+        var l = on.offsetLeft, r = l + on.offsetWidth;
+        if (l < tb.scrollLeft) tb.scrollLeft = l - 16;
+        else if (r > tb.scrollLeft + tb.clientWidth) tb.scrollLeft = r - tb.clientWidth + 16;
+      }
+    }
+    fx('indicators', app);
+  }
+
+  function topBar(info, buttons, live) {
     if (ui.practice) {
       info = '<span class="practice-flag">🎓 ÜBUNG – nichts wird gespeichert</span>';
       buttons = '<button class="btn light small" data-a="practice-stop">✕ Übung beenden</button>';
+      live = false;
     }
-    return '<div class="top"><h1>⚡ <span class="logo">SnackPilot</span></h1><div class="info">' + info + '</div>' + buttons + '</div>';
+    return '<div class="top"><h1>⚡ <span class="logo">SnackPilot</span></h1>' + (live ? '<span class="live-dot"></span>' : '') +
+      '<div class="info">' + info + '</div>' + buttons + '</div>';
   }
   function helpBtn() { return '<button class="btn light small" data-a="help">❓<span class="lbl"> Hilfe</span></button>'; }
 
@@ -307,7 +343,8 @@
     var last = state.shifts[state.shifts.length - 1];
     return topBar('Keine Schicht offen', helpBtn() + '<button class="btn light small" data-a="admin">🔒 Admin</button>') +
       '<div class="page"><div class="center-box card hero" style="text-align:center">' +
-      '<h2>Willkommen am <span class="glow-word">Kiosk</span>! 👋</h2>' +
+      '<div class="chip"><span class="live-dot"></span>Kasse geschlossen</div>' +
+      '<h2><span class="rw">Willkommen</span> <span class="rw">am</span> <span class="rw"><span class="glow-word">Kiosk</span></span><span class="rw">!</span> <span class="rw">👋</span></h2>' +
       '<p class="muted">Bevor verkauft wird, muss eine Schicht gestartet werden.<br>Dabei wird das Geld in der Kasse gezählt.</p>' +
       '<button class="btn primary big block" data-a="start-shift">▶ Schicht starten</button>' +
       '<div class="btn-row two" style="margin-top:10px">' +
@@ -337,7 +374,7 @@
     if (!prods.length) tiles = '<div class="card">Noch keine Produkte. Herr Putz kann sie im Admin-Bereich anlegen.</div>';
     return topBar('👤 ' + esc(sh.sellers) + ' · seit ' + fmtTime(sh.start),
       helpBtn() + '<button class="btn light small" data-a="end-shift">⏹ Schicht beenden</button>' +
-      '<button class="btn light small" data-a="admin">🔒 Admin</button>') +
+      '<button class="btn light small" data-a="admin">🔒 Admin</button>', true) +
       '<div class="sell"><div class="grid-scroll"><div class="grid">' + tiles + '</div></div>' +
       '<div class="cart"><div class="cart-head"><span>Warenkorb</span>' +
       '<button class="btn small" data-a="cart-clear" id="cart-clear">Leeren</button></div>' +
@@ -352,20 +389,26 @@
     return t;
   }
 
+  var shownQty = {}; // was der Warenkorb zuletzt gezeigt hat (für die Effekte)
   function updateCart() {
     var list = $('#cart-list');
     if (!list) return;
+    var prev = shownQty;
+    shownQty = {};
     var html = ui.cartOrder.map(function (id) {
       var p = product(id); if (!p) return '';
       var q = ui.cart[id];
-      return '<div class="row"><div class="n">' + esc(p.name) + '<small>' + eur(p.price) + '</small></div>' +
+      shownQty[id] = q;
+      var isNew = !(id in prev);
+      return '<div class="row' + (isNew ? ' row-in' : '') + '"><div class="n">' + esc(p.name) + '<small>' + eur(p.price) + '</small></div>' +
         '<div class="qty"><button data-a="dec" data-id="' + id + '">−</button>' +
-        '<div class="num" data-a="setqty" data-id="' + id + '">' + q + '</div>' +
+        '<div class="num' + (!isNew && prev[id] !== q ? ' bump' : '') + '" data-a="setqty" data-id="' + id + '">' + q + '</div>' +
         '<button data-a="inc" data-id="' + id + '">+</button></div>' +
         '<div class="lt">' + eur(p.price * q) + '</div></div>';
     }).join('');
     list.innerHTML = html || '<div class="cart-empty">Tippe auf ein Produkt,<br>um es hinzuzufügen.</div>';
-    $('#cart-total').textContent = eur(cartTotal());
+    var tot = $('#cart-total'), txt = eur(cartTotal());
+    if (tot.textContent !== txt) { tot.textContent = txt; fx('replay', tot, 'roll'); }
     $('#pay-btn').disabled = !ui.cartOrder.length;
     // Badges an den Kacheln
     sellable().forEach(function (p) {
@@ -499,6 +542,7 @@
     ui.cart = {}; ui.cartOrder = [];
     render();
     toast('✔ Gespeichert' + (change > 0 ? ' – Rückgeld ' + eur(change) : ''), 'ok');
+    fx('success');
   }
 
   // ---------- Geld zählen (für Start & Ende)
@@ -651,9 +695,9 @@
     ['shifts', 'Schichten'], ['sales', 'Verkäufe'], ['settings', 'Einstellungen']];
 
   function renderAdmin() {
-    var tabs = '<div class="tabs">' + ADMIN_TABS.map(function (t) {
+    var tabs = '<div class="tabs" data-ind="tabs">' + ADMIN_TABS.map(function (t) {
       return '<button class="' + (ui.adminTab === t[0] ? 'on' : '') + '" data-a="tab" data-tab="' + t[0] + '">' + t[1] + '</button>';
-    }).join('') + '</div>';
+    }).join('') + '<i class="ind"></i></div>';
     var body = {
       overview: adminOverview, stats: adminStats, products: adminProducts, stock: adminStock, shopping: adminShopping,
       shifts: adminShifts, sales: adminSales, settings: adminSettings
@@ -1186,9 +1230,25 @@
       '<div class="card"><h2>🔒 Datenschutz</h2><p class="muted" style="margin-top:-6px">Was gespeichert wird und wer es sieht.</p>' +
       '<button class="btn" data-a="privacy">Datenschutz-Info anzeigen</button></div>' +
 
+      fxCard() +
+
       '<div class="card"><h2>Gefahrenzone</h2><button class="btn bad" data-a="reset">Alles löschen & neu anfangen</button>' +
       '<p class="muted">Vorher wird automatisch eine Sicherheitskopie gespeichert. Sollen die Daten wirklich komplett weg (z. B. am Schuljahresende), danach auch „Alle Kopien löschen“ tippen.</p></div>' +
       '<p class="muted" style="text-align:center">SnackPilot · Version 3.0</p>';
+  }
+
+  var FX_OPTS = [['auto', 'Automatisch'], ['full', 'Voll'], ['lite', 'Sparsam'], ['off', 'Aus']];
+  var FX_NAMES = { full: 'Voll', lite: 'Sparsam', off: 'Aus' };
+  function fxCard() {
+    var cur = state.settings.fx || 'auto', inf = fx('info') || {};
+    var now = inf.reduced ? 'Aus, weil am Gerät „Bewegung reduzieren“ an ist'
+      : inf.detected ? 'erkannt: ' + FX_NAMES[inf.detected] + (inf.ms ? ' (' + Math.round(inf.ms) + ' ms pro Bild)' : '') : 'misst gerade …';
+    return '<div class="card"><h2>✨ Effekte</h2>' +
+      '<p class="muted" style="margin-top:-6px">Leucht- und Bewegungs-Effekte. „Automatisch“ misst, wie schnell das Gerät ist, und schaltet bei Ruckeln von selbst auf „Sparsam“.</p>' +
+      '<div class="seg" data-ind="fx">' + FX_OPTS.map(function (o) {
+        return '<button class="' + (cur === o[0] ? 'on' : '') + '" data-a="fx-level" data-v="' + o[0] + '">' + o[1] + '</button>';
+      }).join('') + '<i class="ind"></i></div>' +
+      (cur === 'auto' ? '<p class="muted small-note" style="margin:0">Automatisch – ' + now + '</p>' : '') + '</div>';
   }
 
   function cashMove(sign) {
@@ -1399,9 +1459,9 @@
     var loss = 0;
     shifts.forEach(function (sh) { loss += L.shiftLoss(sh, priceOf).loss; });
     var margin = st.costedRevenue ? Math.round(st.profit / st.costedRevenue * 100) : 0;
-    var html = '<div class="seg">' + RANGES.map(function (r) {
+    var html = '<div class="seg" data-ind="range">' + RANGES.map(function (r) {
       return '<button class="' + (ui.statRange === r[0] ? 'on' : '') + '" data-a="stat-range" data-r="' + r[0] + '">' + r[1] + '</button>';
-    }).join('') + '</div>' +
+    }).join('') + '<i class="ind"></i></div>' +
       '<div class="stats">' +
       stat('Umsatz', eur(st.revenue), plural(st.count, 'Verkauf', 'Verkäufe')) +
       stat('Ø pro Verkauf', eur(st.avg), '') +
@@ -1915,7 +1975,7 @@
     },
     'home': function () { ui.view = 'sell'; render(); },
 
-    'add': function (el) { var id = el.getAttribute('data-id'); setQty(id, (ui.cart[id] || 0) + 1); },
+    'add': function (el) { var id = el.getAttribute('data-id'); fx('add', el); setQty(id, (ui.cart[id] || 0) + 1); },
     'inc': function (el) { var id = el.getAttribute('data-id'); setQty(id, (ui.cart[id] || 0) + 1); },
     'dec': function (el) { var id = el.getAttribute('data-id'); setQty(id, (ui.cart[id] || 0) - 1); },
     'setqty': function (el) {
@@ -2058,6 +2118,11 @@
     'void': function (el) { voidSale(el.getAttribute('data-id')); },
     'cash-out': function () { cashMove(-1); },
     'cash-in': function () { cashMove(1); },
+    'fx-level': function (el) {
+      var v = el.getAttribute('data-v');
+      if (v === 'auto') fx('remeasure'); // bewusst „Automatisch“ gewählt → neu messen
+      state.settings.fx = v; save(); render();
+    },
     'toggle': function (el) { var k = el.getAttribute('data-k'); state.settings[k] = !state.settings[k]; save(); render(); },
     'lowstock': function () {
       numpad({ title: 'Warnung ab wie vielen Stück?', value: state.settings.lowStock, onOk: function (v) { state.settings.lowStock = v; save(); render(); } });
@@ -2172,6 +2237,7 @@
 
   // ------------------------------------------------------------------ Start
   load();
+  fx('init', state.settings.fx);
   checkLostCart();
   render();
   dailySnapshot();
