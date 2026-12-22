@@ -183,7 +183,7 @@ At handover: 31/31 pass in UTC and in Berlin time.
 |---|---|---|
 | `test4.js` | Effects: levels, sale effects, admin tabs, settings, off/lite, reduced motion, phone, simulated jank → auto-downgrade, fx.js blocked or throwing | 62/62 |
 | `test3.js` (+`test3-seed.js`) | v3 features: practice, security, stats, shopping, backup, privacy | 64/64 |
-| `test.js` | Basic flow, tap latency (0.094 ms/tap), phone overflow, screenshots | OK |
+| `basic.js` | Basic flow, tap latency (0.094 ms/tap), phone overflow, screenshots | OK |
 | `migrate.js` | Old data (2254e72) → HEAD on the same origin | 13/13 |
 | `update.js` | SW update path, old version → new (`FROM` defaults to 67e1f18; cache names read via `git show rev:sw.js`) | OK from 67e1f18 and 2254e72 |
 | `rollback.js` | HEAD → `version-2` branch → HEAD with the SW, data must survive | 10/10 |
