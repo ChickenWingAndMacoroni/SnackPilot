@@ -127,16 +127,16 @@ test('dayKey und weekKey (Montag der Woche)', () => {
   assert.equal(L.weekKey(at(2027, 1, 1)), '2026-12-28'); // Freitag über den Jahreswechsel
 });
 
-// ---------------------------------------------------------------- Klau-Trend
+// ---------------------------------------------------------------- Abweichungen pro Woche
 const priceOf = (pid) => ({ w: 50, d: 50 })[pid] || 0;
 
-test('theftTrend: Verlust pro Woche = fehlendes Geld + fehlende Ware', () => {
+test('diffTrend: Fehlbetrag pro Woche = fehlendes Geld + fehlende Ware', () => {
   const shifts = [
     { id: 'A', start: at(2026, 12, 7, 9, 25), diff: -50, stock: [['d', 10, 9], ['w', 5, 5]] },
-    { id: 'B', start: at(2026, 12, 8, 11, 15), diff: 0, stock: [['w', 5, 6]] }, // 1 zu viel = kein Verlust
+    { id: 'B', start: at(2026, 12, 8, 11, 15), diff: 0, stock: [['w', 5, 6]] }, // 1 zu viel = kein Fehlbetrag
     { id: 'C', start: at(2026, 12, 14, 9, 25), diff: 20, stock: [] }
   ];
-  const tr = L.theftTrend(shifts, priceOf);
+  const tr = L.diffTrend(shifts, priceOf);
   assert.deepEqual(tr.weeks, [
     { key: '2026-12-07', shifts: 2, cash: -50, cashLoss: 50, goods: 50, items: 1, loss: 100 },
     { key: '2026-12-14', shifts: 1, cash: 20, cashLoss: 0, goods: 0, items: 0, loss: 0 }
@@ -146,10 +146,10 @@ test('theftTrend: Verlust pro Woche = fehlendes Geld + fehlende Ware', () => {
   assert.equal(tr.recent, null);
 });
 
-test('theftTrend: vergleicht erstes und letztes Drittel ab 6 Schichten', () => {
+test('diffTrend: vergleicht erstes und letztes Drittel ab 6 Schichten', () => {
   const diffs = [-300, -200, -100, 0, 0, 0];
   const shifts = diffs.map((d, i) => ({ id: 'S' + i, start: at(2026, 12, 1 + i, 9, 30), diff: d, stock: [] }));
-  const tr = L.theftTrend(shifts, priceOf);
+  const tr = L.diffTrend(shifts, priceOf);
   assert.equal(tr.enough, true);
   assert.equal(tr.early, 250); // (300 + 200) / 2
   assert.equal(tr.recent, 0);
@@ -351,4 +351,98 @@ test('fxLevel: Effekt-Stufe nach Einstellung und Gerät', () => {
   assert.equal(L.fxLevel('auto', 20, false), 'full');
   assert.equal(L.fxLevel('auto', 20.5, false), 'lite');
   assert.equal(L.fxLevel(undefined, 16, false), 'full'); // alte Daten ohne Einstellung = automatisch
+});
+
+// ---------------------------------------------------------------- Abgleich pro Schicht
+const P = (id, stock, price, o) => ({ id, name: id.toUpperCase(), price, stock, active: true, ...o });
+const rowsOf = (sh, prods, moves, sold, counts) => L.reconcile(sh, prods, moves, sold, counts).map((r) => L.stockRow(r));
+
+test('reconcile: Anfang 50, verkauft 20, gezählt 25 → 5 fehlen, egal ob das Geld stimmt', () => {
+  const sh = { id: 'A', open: [['d', 50, 50, 1]] };
+  const [r] = rowsOf(sh, [P('d', 30, 50)], [], { d: 20 }, { d: 25 });
+  assert.deepEqual([r.open, r.sold, r.expected, r.counted, r.variance, r.missing, r.value], [50, 20, 30, 25, -5, 5, 250]);
+  assert.deepEqual(L.shiftLoss({ diff: 0, stock: L.reconcile(sh, [P('d', 30, 50)], [], { d: 20 }, { d: 25 }) }, () => 999),
+    { cashLoss: 0, goods: 250, items: 5, loss: 250 });
+});
+
+test('reconcile: Anfangs-Unterschied, Ware rein, Korrektur, Abschreibung und Storno getrennt', () => {
+  const sh = { id: 'A', open: [['d', 50, 48, 1], ['x', 9, null, 0]] };
+  const moves = [
+    { s: 'A', type: 'open', pid: 'd', qty: -2 },     // Zählung – keine Bewegung
+    { s: 'A', type: 'in', pid: 'd', qty: 10 },
+    { s: 'A', type: 'waste', pid: 'd', qty: -3 },
+    { s: 'A', type: 'fix', pid: 'd', qty: -1 },
+    { s: 'A', type: 'back', pid: 'd', qty: 2 },      // Storno aus alter Schicht
+    { s: 'B', type: 'in', pid: 'd', qty: 99 },       // andere Schicht
+    { s: 'A', type: 'price', pid: 'd', from: 50, to: 60 },
+    { s: 'A', type: 'count', pid: 'd', qty: 7 }
+  ];
+  const rows = rowsOf(sh, [P('d', 36, 60), P('x', 9, 100, { active: false }), P('n', 4, 80)], moves.concat({ s: 'A', type: 'in', pid: 'n', qty: 4 }), { d: 20 }, { d: 37, n: 4 });
+  const d = rows[0];
+  // 48 + 10 + (−1 + 2) − 3 − 20 = 36, gezählt 37 → 1 zu viel; am Anfang fehlten schon 2
+  assert.deepEqual([d.open, d.openExpected, d.openDiff, d.inn, d.corr, d.waste, d.sold, d.expected, d.variance, d.missing, d.value], [48, 50, -2, 10, 1, 3, 20, 36, 1, 0, 0]);
+  assert.equal(rows.length, 2, 'ausgeblendet und unbewegt → wird nicht verlangt');
+  assert.deepEqual([rows[1].pid, rows[1].open, rows[1].openExpected, rows[1].expected, rows[1].variance], ['n', 0, null, 4, 0], 'neu in dieser Schicht');
+});
+
+test('reconcile: während der Schicht ausgeblendet → muss trotzdem gezählt werden; fehlende Zählung ist nicht 0', () => {
+  const sh = { id: 'A', open: [['d', 5, 5, 1]] };
+  const raw = L.reconcile(sh, [P('d', 5, 50, { active: false })], [], {}, {});
+  const r = L.stockRow(raw[0]);
+  assert.deepEqual([r.counted, r.variance, r.missing, r.value], [null, null, 0, 0]);
+  const closed = { startCash: 0, startExpected: null, diff: 0, stock: raw, rev: [] };
+  assert.equal(L.shiftIssues(closed).uncounted.length, 1);
+  assert.equal(L.reviewState(closed), 'open', 'nicht gezählt gilt nicht als geprüft');
+  assert.equal(L.shiftLoss(closed, () => 50).loss, 0);
+});
+
+test('shiftIssues + reviewState: Kasse, Anfangskasse und Ware getrennt; alte Berichte melden sich nicht von selbst', () => {
+  const row = (exp, cnt, open, openExp) => ['d', exp, cnt, 'D', 50, open, openExp, 1, 0, 0, 0, 0];
+  const sh = { startCash: 900, startExpected: 1000, diff: 0, stock: [row(10, 12, 10, 10), row(5, 5, 5, 6)], rev: [] };
+  const i = L.shiftIssues(sh);
+  assert.deepEqual([i.cash, i.openCash, i.goods.length, i.openGoods.length, i.missing, i.surplus, i.value, i.any], [0, -100, 1, 1, 0, 2, 0, true]);
+  assert.equal(L.reviewState(sh), 'open');
+  assert.equal(L.reviewState({ ...sh, rev: [{ res: 'open' }, { res: 'done' }] }), 'done');
+  assert.equal(L.reviewState({ ...sh, rev: [{ res: 'done' }, { res: 'open' }] }), 'open');
+  assert.equal(L.reviewState({ startCash: 0, diff: 0, stock: [['d', 5, 5]], rev: [] }), 'ok');
+  assert.equal(L.reviewState({ startCash: 0, diff: -50, stock: [] }), 'old');
+});
+
+test('shiftIssues: Korrekturen von Hand sind ein eigener Grund, ohne fehlende Ware zu erhöhen', () => {
+  const sh = { startCash: 0, diff: 0, stock: [['d', 25, 25, 'Duplo', 50, 50, 50, 1, 0, -5, 0, 20]], rev: [] };
+  assert.equal(L.reviewState(sh), 'ok', 'nur aus der Zeile: könnte auch ein Storno sein');
+  L.addFix(sh, 'd', 'Duplo', -5); L.addFix(sh, 'd', 'Duplo neu', 5); L.addFix(sh, 'b', 'Bueno', 2);
+  assert.deepEqual(sh.fix, [['d', 'Duplo neu', 2, 5, 5], ['b', 'Bueno', 1, 0, 2]]);
+  const i = L.shiftIssues(sh);
+  assert.deepEqual([i.any, i.fixCount, i.fixDown, i.fixUp, i.missing, i.surplus, i.value, i.goods.length], [true, 3, 5, 7, 0, 0, 0, 0]);
+  assert.deepEqual(i.fixes[0], { pid: 'd', name: 'Duplo neu', count: 2, down: 5, up: 5 });
+  assert.equal(L.reviewState(sh), 'open'); assert.equal(L.reviewState({ ...sh, rev: [{ res: 'done' }] }), 'done');
+  assert.equal(L.shiftLoss(sh).loss, 0);
+});
+
+test('activity: geleerter fremder Warenkorb nennt Besitzer und wer ihn geleert hat; alte Einträge raten nicht', () => {
+  const c = { s: 'A', type: 'clear', h: 1, o: 0, n: 1, amt: 50 };
+  const sh = { id: 'A', start: 0, startCash: 0, ses: [{ n: 'Lena', a: 0, b: 5, w: 'x' }, { n: 'Tim', a: 5 }] };
+  const ev = L.activity(sh, { sales: [], cancels: [{ ...c, t: 6, by: 1 }, { ...c, t: 7, by: 'a' }, { ...c, t: 8 }, { ...c, t: 9, h: undefined }] }).filter((e) => e.k === 'cancel');
+  assert.deepEqual(ev.map((e) => [e.who, e.owner, e.swap]), [['Tim', 'Lena', true], ['Herr Putz', 'Lena', false], ['', 'Lena', false], ['Lena', '', false]]);
+});
+
+test('repeatDiffs: ab 2 Schichten, Preis von damals, Anfang getrennt gezählt', () => {
+  const mk = (id, v, price, od) => ({ id, stock: [['d', 10, 10 + v, 'Duplo', price, 10, 10 - (od || 0), 1, 0, 0, 0, 0], ['w', 5, id === 's1' ? 4 : 5]] });
+  const r = L.repeatDiffs([mk('s1', -2, 50), mk('s2', 0, 50), mk('s3', -1, 80), mk('s4', 1, 80, 3)], () => 10);
+  assert.deepEqual(r, [{ pid: 'd', name: 'Duplo', ids: ['s1', 's3', 's4'], openIds: ['s4'], missing: 3, surplus: 1, value: 180 }]);
+});
+
+test('activity: der Reihe nach, mit Namen von damals; was nicht aufgezeichnet wurde, bleibt leer', () => {
+  const sh = {
+    id: 'A', start: 100, end: 900, startCash: 0, counted: 5, by: 1, crew: [['p1', 'Lena', 90]],
+    ses: [{ p: 'p1', n: 'Lena', a: 100, b: 300, w: 'x' }, { p: 'p2', n: 'Tim', a: 300, b: 900, w: 'e', tk: [50, 1, 0] }], rev: [{ t: 1000, res: 'done', note: 'ok' }]
+  };
+  const ev = L.activity(sh, {
+    sales: [{ id: 'x', t: 200, s: 'A', o: 0, i: [], tot: 50, voided: 950, vo: 'a' }, { id: 'alt', t: 250, s: 'A', i: [], tot: 10 }, { t: 1, s: 'B', i: [], tot: 1 }],
+    cancels: [{ t: 310, s: 'A', type: 'remove', o: 1, n: 1, amt: 50 }],
+    moves: [{ t: 400, s: 'A', o: 'a', type: 'in', pid: 'd', qty: 3 }, { t: 500, type: 'fix', pid: 'd', qty: 1 }, { t: 5000, type: 'fix', pid: 'd', qty: 1 }]
+  });
+  assert.deepEqual(ev.map((e) => e.t + ' ' + e.k + ' ' + e.who), ['90 join Lena', '100 start Lena', '200 sale Lena', '250 sale ', '300 out Lena', '300 in Tim',
+    '310 cancel Tim', '400 move Herr Putz', '500 move ', '900 end Tim', '950 void Herr Putz', '1000 review Herr Putz']);
 });

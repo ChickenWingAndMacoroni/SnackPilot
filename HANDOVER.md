@@ -1,6 +1,6 @@
 # SnackPilot – Handover
 
-This handover is for the next AI model or developer taking over. It is written so you can re-check everything from scratch. All facts below were true at commit `c8b9cde` (Clean Glass redesign), as of December 2026.
+This handover is for the next AI model or developer taking over. It is written so you can re-check everything from scratch. Sections 1–10 describe commit `c8b9cde` (Clean Glass redesign) as of December 2026. **§11 describes version 3.1** (sign-in, reconciliation, review), which changes the file list, data model, tests and cache name.
 
 ---
 
@@ -227,3 +227,44 @@ At handover: 31/31 pass in UTC and in Berlin time.
 5. Serve the repo and run `handover/e2e/test4.js` and `test3.js` (after fixing the paths).
 6. Open the live URL and compare it with `handover/screens-clean-glass.png`. Test offline (DevTools → Offline → reload).
 7. Read app.js top to bottom once: it's one IIFE, and the render functions are grouped by screen (sell, start/end shift, admin tabs, stats, practice, snapshots, actions map at `var actions = {`).
+
+---
+
+## 11. Version 3.1: sign-in, reconciliation, review and student tutorial
+
+Release from `morphy-work`: `kiosk-v8` with `auth.js` and `tutorial.js` in `FILES` (24 entries). The immediate predecessor is `7e279e1` (local tag `pre-v3.1-7e279e1`, verified ZIP). The older `version-2` branch in §7 is not the previous release. For rollback, close shifts and back up each device, then restore the previous code in a new commit with a fresh cache name. Never force-push.
+
+**Deine erste Schicht** opens on the home screen and from Hilfe. The lesson examples run entirely inside the dialog, including the sample PIN, change and failed saves. Chapters adapt to sign-in and stock-count settings. Closing the dialog discards progress. The separate practice register is offered at the end only when there is no shift or cart and products are available.
+
+**Files:** `auth.js` (window.SnackAuth: PBKDF2-SHA-256 via Web Crypto, 16-byte salt, 100k–600k rounds picked per device and stored with each hash). `logic.js` got `stockRow`, `reconcile`, `shiftIssues`, `reviewState`, `repeatDiffs`, `activity`; `theftTrend` is now `diffTrend`.
+
+**Off by default.** Until Herr Putz turns it on (Admin → Team), shifts with free-text names work as before. An open old shift finishes the old way.
+
+**New data (no key was renamed):**
+
+| Where | What |
+|---|---|
+| `adminCred` `{s,n,h}` | Hash of the admin PIN. Once it exists, `pin` is deleted. A readable old PIN is converted at the first correct login. |
+| `team` | `{on, list:[{id,name,active,cred}], sec:{profileId: lockout}}` |
+| `settings.openCount` | Count goods at shift start too (default true) |
+| `shift.acc/crew/ses/open` | Signed-in shift: `crew [[profile,name,time]]`, `ses [{p,n,a,b,w,tk}]` = who was at the register from–to (`w`: x handover, l lock, r reload, e end, d deactivated; `tk` = took over a cart), `open [[product, app stock, counted or null, active]]` |
+| `sale.o`, `cancel.o`, `move.o` | Index into `shift.ses`, or `'a'` = admin. Missing = not recorded; never guess. |
+| `cancel.h`, `cancel.by` | `h: 1` = someone else's cart was cleared (handover, or admin ending the shift). Then `o` is the owner of the cart and `by` is who cleared it (session index or `'a'`). `h` without `by` = the person was not recorded. |
+| `shift.fix` | Manual stock corrections during the shift: `[[product, name, how often, pieces down, pieces up]]`, written by `L.addFix`. Its own reason for a review, even if the final count fits. Never added to missing goods. Restocks, write-offs and the automatic `back` entries after a void do not count. |
+| `cancel.i`, `move.s`, `move.sale` | Items, shift and sale references |
+| `shifts[].stock` rows | First 3 values unchanged (old versions can read them), then name, price, opening, app opening, counted?, in, corrections, write-offs, sold. Always read them with `L.stockRow`. |
+| `shifts[].rev` | Append-only reviews. Missing = report from before 3.1 (not flagged automatically). |
+| `product.cnt` | Time of the last physical count. Voiding an older sale then leaves the stock alone (no double counting). |
+| `shift.countedVoids` | Optional list of [product ID, name, quantity] for items counted after sale and then voided within the same shift. These trigger a review separate from manual corrections and missing goods. Closing the shift preserves this list. |
+
+**Rules to keep:**
+- Every important change goes through `commit(fn)`: on a failed write it reloads the last saved state. Look things up by ID *inside* `fn`, because old object references are stale after a failure. Exceptions: `completeSale` and `logCancel` undo by hand (no reload on the hot path), and PIN failure counters always stay.
+- Clearing someone else's cart at a handover goes through `startSession(pid, null, drop)`: new session and cancellation are one save. Only then does the cart change.
+- `ui.op` (who is signed in) is never saved, so a reload always locks.
+- Never show expected numbers on student screens in a signed-in shift (tiles, warnings, public shopping list, practice mode).
+- Discrepancies belong to the shift. No per-person totals or rankings.
+- PIN hashes never go into backup files. `keepAuth()` keeps this device's PINs and sign-in setting on restore.
+
+**Tests:** `node --test` (89 tests in 5 files; `tests/fake-browser.js` is the shared stand-in for the browser). Chrome checks under `handover/e2e/` need only `npm i playwright-core`: `accountability.js` (three screen sizes, screenshots, offline, update from an old version), `cart.js` (incremental updates), `tutorial.js` (offline phone and tablet, Help with an open cart) and `bench.js` (speed old vs. new). The older scripts in §8 still have fixed paths; `test3.js` looks for the old chart id `theft`, which is now `diffs`.
+
+**Known limits:** not tested on a real iPad with iOS 12. No automatic lock for sellers (only the lock button and reload). `moves` and `cancels` are capped at 3000 entries, so the detailed activity of very old shifts gets shorter. Shift report figures stay. Earlier reports without correction or void markers are not flagged retroactively. Going back to an older version resets the admin PIN to `1234` there.

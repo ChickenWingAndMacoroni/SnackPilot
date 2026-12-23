@@ -7,11 +7,14 @@
   'use strict';
 
   var L = window.SnackLogic; // Rechen-Logik aus logic.js (mit Tests)
+  var AUTH = window.SnackAuth || { available: function () { return false; } }; // PIN-Prüfung aus auth.js
   // Effekte aus fx.js – laufen abgeschirmt: Fehlt fx.js oder geht ein Effekt kaputt, verkauft die Kasse ganz normal weiter
   function fx(name, a, b) { try { var F = window.SnackFX; return F && F[name] ? F[name](a, b) : undefined; } catch (e) { return undefined; } }
   var DATA_KEY = 'kiosk-data-v1';
   var CART_KEY = 'kiosk-cart';
   var AUTO_LOCK_MS = 2 * 60 * 1000;
+  var SELLER_LOCK_MS = 2 * 60 * 1000; // nach 5 falschen Verkäufer-PINs
+  var START_PIN = '1234';
   var WD = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
   var WD_LONG = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'];
   var IMG_PREFIX = 'kiosk-img-';
@@ -74,9 +77,9 @@
   function defaultState() {
     return {
       v: 1,
-      pin: '1234',
+      pin: START_PIN,     // nur bis zur ersten eigenen PIN, danach gibt es nur noch adminCred (Prüfwert)
       settings: {
-        requireStockCount: true, showDiffToSellers: false, lowStock: 5, coverDays: 5, fx: 'auto',
+        requireStockCount: true, openCount: true, showDiffToSellers: false, lowStock: 5, coverDays: 5, fx: 'auto',
         breaks: [{ name: '1. Pause', from: '09:30', to: '09:50' }, { name: '2. Pause', from: '11:20', to: '11:40' }]
       },
       seed: SEED_VERSION,
@@ -90,23 +93,28 @@
       sec: { fails: 0, until: 0, log: [] }, // PIN-Sperre
       lastBackup: null,
       lastSnap: null,
-      setup: {}           // „Erste Schritte“
+      setup: {},          // „Erste Schritte“
+      team: { on: false, list: [], sec: {} } // Verkäufer: list = [{ id, name, active, cred }], sec = PIN-Sperre pro Verkäufer
     };
   }
 
+  var blank = null; // Startzustand beim allerersten Öffnen, solange noch nichts gespeichert ist
   function load() {
+    var raw = null;
     try {
-      var raw = localStorage.getItem(DATA_KEY);
+      raw = localStorage.getItem(DATA_KEY) || blank;
       state = raw ? JSON.parse(raw) : defaultState();
     } catch (e) {
       state = defaultState();
     }
     normalize();
+    if (!raw) blank = JSON.stringify(state);
   }
   function normalize() {
     var d = defaultState();
     var oldSeed = state.seed || 1;
-    for (var k in d) if (!(k in state)) state[k] = d[k];
+    for (var k in d) if (!(k in state) && !(k === 'pin' && state.adminCred)) state[k] = d[k];
+    if (state.adminCred) delete state.pin; // kann nach einem Ausflug in eine ältere Version wieder da sein – gilt nicht mehr
     for (var s in d.settings) if (!(s in state.settings)) state.settings[s] = d.settings[s];
     // Alte Start-Produkte (ohne Fotos) ersetzen, solange noch nie verkauft wurde
     if (oldSeed < SEED_VERSION) {
@@ -129,6 +137,19 @@
       }
       return false;
     }
+  }
+
+  // Wichtige Änderung: ganz oder gar nicht. Klappt das Speichern nicht, gilt wieder der zuletzt gespeicherte Stand,
+  // und nochmal versuchen kann nichts doppelt eintragen. Achtung: change() muss Produkte, Schichten usw. frisch nachschlagen
+  // (per ID), weil nach einem Fehler neue Objekte in state liegen.
+  function commit(change, failMsg) {
+    change();
+    if (save()) return true;
+    var sec = state.sec, teamSec = state.team.sec;
+    load();
+    state.sec = sec; state.team.sec = teamSec; // falsche PIN-Versuche zählen trotzdem weiter
+    if (failMsg !== '') toast(failMsg || 'NICHT gespeichert – es wurde nichts geändert. Bitte nochmal versuchen.', 'bad');
+    return false;
   }
 
   function getImg(id) {
@@ -165,13 +186,43 @@
     return '<div class="ph" style="background:' + esc(p.color || COLORS[0]) + '">' + esc(initials(p.name)) + '</div>';
   }
 
-  function logMove(m) { m.t = Date.now(); state.moves.push(m); if (state.moves.length > 3000) state.moves.splice(0, state.moves.length - 3000); }
+  // m.s = Schicht, m.o = wer: 'a' = Herr Putz (Admin), Zahl = Anmeldung in dieser Schicht (shift.ses)
+  function logMove(m) {
+    m.t = Date.now();
+    if (m.s == null && state.shift) m.s = state.shift.id;
+    state.moves.push(m);
+    if (state.moves.length > 3000) state.moves.splice(0, state.moves.length - 3000);
+  }
+  function adminMove(m) { m.o = 'a'; logMove(m); }
 
   // ------------------------------------------------------------------ Schicht-Rechnungen
   function shiftSummary(sh) { return L.shiftSummary(sh, state.sales); }
   function priceOf(pid) { var p = product(pid); return p ? p.price : 0; }
   function hasData() { return state.sales.length > 0 || state.shifts.length > 0; }
   function backupIsDue() { return L.backupDue(state.lastBackup, Date.now(), hasData()); }
+  function shiftById(id) {
+    if (state.shift && state.shift.id === id) return state.shift;
+    for (var i = state.shifts.length - 1; i >= 0; i--) if (state.shifts[i].id === id) return state.shifts[i];
+    return null;
+  }
+
+  // ------------------------------------------------------------------ Team: wer bedient gerade die Kasse?
+  // Schicht mit Anmeldung: shift.acc = 1, shift.crew = [[Profil, Name, Zeit]], shift.ses = [{ p: Profil, n: Name, a: von, b: bis, w: Grund }]
+  // Namen stehen als Kopie drin, damit alte Berichte beim Umbenennen gleich bleiben.
+  function teamOn() { return state.team.on && !ui.practice; }
+  function accShift() { return !!(state.shift && state.shift.acc); }
+  function locked() { return accShift() && ui.op == null; }
+  function profile(id) {
+    for (var i = 0; i < state.team.list.length; i++) if (state.team.list[i].id === id) return state.team.list[i];
+    return null;
+  }
+  function readyTeam() { return state.team.list.filter(function (p) { return p.active && p.cred; }); }
+  function pinIsDefault() { return !state.adminCred && state.pin === START_PIN; }
+  function openSession() {
+    var s = state.shift.ses, last = s[s.length - 1];
+    return last && !last.b ? last : null;
+  }
+  function endSession(why) { var e = openSession(); if (e) { e.b = Date.now(); e.w = why; } }
 
   // ------------------------------------------------------------------ UI-Zustand
   var ui = {
@@ -185,7 +236,11 @@
     statRange: '30',
     statTable: {},
     pinAlert: null,
-    updateReady: false
+    updateReady: false,
+    op: null,              // aktive Anmeldung (Nummer in shift.ses) – wird nie gespeichert, nach dem Neuladen gilt: neu anmelden
+    cartOp: null,          // zu welcher Anmeldung der offene Warenkorb gehört
+    shiftFilter: 'all',
+    shiftShown: 20
   };
 
   // ------------------------------------------------------------------ Toast
@@ -217,12 +272,13 @@
 
   // Ziffernblock
   function numpad(opts) {
-    // opts: title, money (bool), value (Zahl), allowNegative, onOk(value)
-    var buf = opts.value ? (opts.money ? moneyStr(opts.value) : String(opts.value)) : '';
+    // opts: title, money (bool), value (Zahl), required (bool), onOk(value)
+    // required = es muss wirklich etwas eingetippt werden (auch 0) – „nicht gezählt“ ist nicht dasselbe wie 0
+    var buf = opts.value || (opts.required && opts.value === 0) ? (opts.money ? moneyStr(opts.value) : String(opts.value)) : '';
     var fresh = true; // erste Taste ersetzt den alten Wert
     var m = {
       render: function () {
-        var shown = buf === '' ? '0' : buf;
+        var shown = buf === '' ? (opts.required ? '–' : '0') : buf;
         return '<h2>' + esc(opts.title) + '</h2>' +
           (opts.hint ? '<p class="muted" style="margin-top:-6px">' + esc(opts.hint) + '</p>' : '') +
           '<div class="np-display">' + esc(shown) + (opts.money ? ' €' : '') + '</div>' +
@@ -250,6 +306,7 @@
         clr: function () { fresh = false; buf = ''; renderModal(); },
         cancel: function () { closeModal(); },
         ok: function () {
+          if (opts.required && buf === '') { toast('Bitte die Zahl eintippen – wenn nichts da ist: 0', 'bad'); return; }
           var v = opts.money ? parseMoney(buf) : (parseInt(buf || '0', 10) || 0);
           closeModal();
           opts.onOk(v);
@@ -296,6 +353,7 @@
     else if (ui.view === 'end') app.innerHTML = renderEnd();
     else if (ui.view === 'ended') app.innerHTML = renderEnded();
     else if (!state.shift) app.innerHTML = renderNoShift();
+    else if (locked()) app.innerHTML = renderLock();
     else { app.innerHTML = renderSell(); updateCart(); }
     if (ui.view === 'admin' && ui.adminTab === 'settings') fillSnapList();
     afterRender(app, keep);
@@ -306,7 +364,7 @@
   // und die Scroll-Position bleibt, wo sie war.
   var lastScreen = null, lastCharts = null;
   function afterRender(app, keep) {
-    var key = [ui.view, ui.view === 'admin' ? ui.adminTab : '', state.shift ? 'open' : '', ui.flow && ui.flow.step || '', ui.practice ? 'p' : ''].join('|');
+    var key = [ui.view, ui.view === 'admin' ? ui.adminTab : '', state.shift ? (locked() ? 'lock' : 'open') : '', ui.flow && ui.flow.step || '', ui.practice ? 'p' : ''].join('|');
     var charts = key + '|' + ui.statRange;
     var main = app.querySelector('.page, .sell'), sc = app.querySelector('.page, .grid-scroll');
     if (key !== lastScreen) { if (main) main.className += ' enter' + (fx('level') === 'full' ? ' enter-full' : ''); }
@@ -338,6 +396,24 @@
   }
   function helpBtn() { return '<button class="btn light small" data-a="help">❓<span class="lbl"> Hilfe</span></button>'; }
 
+  function tutorialBtn() {
+    if (!window.SnackTutorial || ui.practice) return '';
+    return '<button class="btn tutorial-launch" data-a="tutorial">' +
+      '<span class="tutorial-icon" aria-hidden="true">▶</span><span><b>Deine erste Schicht</b>' +
+      '<small>Anleitung zum Mitmachen</small></span><span aria-hidden="true">›</span></button>';
+  }
+
+  function showTutorial() {
+    if (!window.SnackTutorial || ui.practice) return;
+    var team = state.shift ? accShift() : teamOn();
+    openModal(window.SnackTutorial({
+      team: team, openCount: team && state.settings.openCount,
+      closeCount: team || state.settings.requireStockCount,
+      redraw: renderModal, close: closeModal,
+      practice: !state.shift && !ui.cartOrder.length && sellable().length ? startPractice : null
+    }));
+  }
+
   // ---------- Keine Schicht offen
   function renderNoShift() {
     var last = state.shifts[state.shifts.length - 1];
@@ -347,10 +423,11 @@
       '<h2><span class="rw">Willkommen</span> <span class="rw">am</span> <span class="rw"><span class="glow-word">Kiosk</span></span><span class="rw">!</span> <span class="rw">👋</span></h2>' +
       '<p class="muted">Bevor verkauft wird, muss eine Schicht gestartet werden.<br>Dabei wird das Geld in der Kasse gezählt.</p>' +
       '<button class="btn primary big block" data-a="start-shift">▶ Schicht starten</button>' +
+        tutorialBtn() +
       '<div class="btn-row two" style="margin-top:10px">' +
       '<button class="btn light" data-a="practice">🎓 Üben<span class="lbl"> (ohne Speichern)</span></button>' +
       '<button class="btn light" data-a="shopping">🛒 Einkaufsliste</button></div>' +
-      (last ? '<p class="muted" style="margin-top:16px">Letzte Schicht: ' + esc(last.sellers) + ', ' + fmtDT(last.end) + '</p>' : '') +
+      (last ? '<p class="muted" style="margin-top:16px">Letzte Schicht: ' + fmtDT(last.end) + '</p>' : '') +
       (backupIsDue() ? '<p class="note-warn">💾 Wöchentliches Backup fällig – Herr Putz: Admin → Backup speichern</p>' : '') +
       (ui.updateReady ? '<p style="margin:14px 0 0"><button class="btn small" data-a="reload-app">🔄 Neue Version laden</button></p>' : '') +
       '</div><p class="footer-links"><button class="linkbtn" data-a="help">❓ Hilfe</button> · ' +
@@ -364,17 +441,21 @@
     var low = state.settings.lowStock;
     var tiles = prods.map(function (p) {
       var cls = p.stock <= 0 ? 'out' : (p.stock <= low ? 'low' : '');
+      // Mit Anmeldung wird am Ende „blind“ gezählt – deshalb stehen hier keine Stückzahlen
+      var left = p.stock <= 0 ? 'Leer' : !sh.acc ? 'Lager: ' + p.stock : cls ? 'Wenig da' : '&nbsp;';
       return '<div class="tile' + (p.stock <= 0 ? ' empty' : '') + '" data-a="add" data-id="' + p.id + '" id="t-' + p.id + '">' +
         '<div class="pic">' + picHtml(p) + '</div>' +
         '<div class="name">' + esc(p.name) + '</div>' +
         '<div class="price">' + eur(p.price) + '</div>' +
-        '<div class="stock ' + cls + '">' + (p.stock <= 0 ? 'Leer' : 'Lager: ' + p.stock) + '</div>' +
+        '<div class="stock ' + cls + '">' + left + '</div>' +
         '<div class="badge hidden"></div></div>';
     }).join('');
     if (!prods.length) tiles = '<div class="card">Noch keine Produkte. Herr Putz kann sie im Admin-Bereich anlegen.</div>';
-    return topBar('👤 ' + esc(sh.sellers) + ' · seit ' + fmtTime(sh.start),
-      helpBtn() + '<button class="btn light small" data-a="end-shift">⏹ Schicht beenden</button>' +
-      '<button class="btn light small" data-a="admin">🔒 Admin</button>', true) +
+    var op = sh.acc ? sh.ses[ui.op] : null;
+    return topBar(op ? '<button class="btn small op-btn" data-a="operator" aria-label="An der Kasse: ' + esc(op.n) + '. Wechseln oder sperren"><span class="lbl">👤 </span><b>' + esc(op.n) + '</b> ⇄</button>'
+      : '👤 ' + esc(sh.sellers) + ' · seit ' + fmtTime(sh.start),
+      helpBtn() + '<button class="btn light small" data-a="end-shift">⏹ ' + (op ? '<span class="lbl">Schicht beenden</span><span class="short">Ende</span>' : 'Schicht beenden') + '</button>' +
+      '<button class="btn light small" data-a="admin">🔒 Admin</button>', !op) +
       '<div class="sell"><div class="grid-scroll"><div class="grid">' + tiles + '</div></div>' +
       '<div class="cart"><div class="cart-head"><span>Warenkorb</span>' +
       '<button class="btn small" data-a="cart-clear" id="cart-clear">Leeren</button></div>' +
@@ -389,36 +470,55 @@
     return t;
   }
 
-  var shownQty = {}; // was der Warenkorb zuletzt gezeigt hat (für die Effekte)
-  function updateCart() {
+  function cartRow(p, fresh) {
+    var id = esc(p.id), q = ui.cart[p.id];
+    return '<div id="cart-row-' + id + '" class="row' + (fresh ? ' row-in' : '') + '"><div class="n">' + esc(p.name) + '<small>' + eur(p.price) + '</small></div>' +
+      '<div class="qty"><button data-a="dec" data-id="' + id + '">−</button>' +
+      '<div class="num" data-a="setqty" data-id="' + id + '">' + q + '</div>' +
+      '<button data-a="inc" data-id="' + id + '">+</button></div>' +
+      '<div class="lt">' + eur(p.price * q) + '</div></div>';
+  }
+
+  function updateBadge(id) {
+    var tile = document.getElementById('t-' + id);
+    if (!tile) return;
+    var q = ui.cart[id] || 0, badge = tile.lastChild;
+    badge.textContent = q || '';
+    badge.className = q ? 'badge' : 'badge hidden';
+    tile.classList.toggle('in-cart', !!q);
+  }
+
+  // Beim Tippen nur die betroffene Zeile anfassen. So bleiben die anderen Knöpfe und die Scrollposition erhalten.
+  function updateCart(changed) {
     var list = $('#cart-list');
     if (!list) return;
-    var prev = shownQty;
-    shownQty = {};
-    var html = ui.cartOrder.map(function (id) {
-      var p = product(id); if (!p) return '';
-      var q = ui.cart[id];
-      shownQty[id] = q;
-      var isNew = !(id in prev);
-      return '<div class="row' + (isNew ? ' row-in' : '') + '"><div class="n">' + esc(p.name) + '<small>' + eur(p.price) + '</small></div>' +
-        '<div class="qty"><button data-a="dec" data-id="' + id + '">−</button>' +
-        '<div class="num' + (!isNew && prev[id] !== q ? ' bump' : '') + '" data-a="setqty" data-id="' + id + '">' + q + '</div>' +
-        '<button data-a="inc" data-id="' + id + '">+</button></div>' +
-        '<div class="lt">' + eur(p.price * q) + '</div></div>';
-    }).join('');
-    list.innerHTML = html || '<div class="cart-empty">Tippe auf ein Produkt,<br>um es hinzuzufügen.</div>';
+    if (!ui.cartOrder.length) {
+      list.innerHTML = '<div class="cart-empty">Tippe auf ein Produkt,<br>um es hinzuzufügen.</div>';
+    } else if (!changed || !list.firstElementChild) {
+      list.innerHTML = ui.cartOrder.map(function (id) {
+        var p = product(id);
+        return p ? cartRow(p, false) : '';
+      }).join('');
+    } else {
+      var row = document.getElementById('cart-row-' + changed.id), q = ui.cart[changed.id];
+      if (!q) {
+        if (row) list.removeChild(row);
+      } else if (!row) {
+        if (ui.cartOrder.length === 1) list.innerHTML = '';
+        list.insertAdjacentHTML('beforeend', cartRow(changed, true));
+      } else {
+        var num = row.querySelector('.num');
+        row.classList.remove('row-in');
+        num.textContent = q;
+        row.querySelector('.lt').textContent = eur(changed.price * q);
+        fx('replay', num, 'bump');
+      }
+    }
+    if (changed) updateBadge(changed.id);
+    else ui.cartOrder.forEach(updateBadge);
     var tot = $('#cart-total'), txt = eur(cartTotal());
     if (tot.textContent !== txt) { tot.textContent = txt; fx('replay', tot, 'roll'); }
     $('#pay-btn').disabled = !ui.cartOrder.length;
-    // Badges an den Kacheln
-    sellable().forEach(function (p) {
-      var tile = document.getElementById('t-' + p.id);
-      if (!tile) return;
-      var q = ui.cart[p.id] || 0;
-      var b = tile.lastChild;
-      if (q) { b.textContent = q; b.className = 'badge'; tile.className = tile.className.replace(' in-cart', '') + ' in-cart'; }
-      else { b.className = 'badge hidden'; tile.className = tile.className.replace(' in-cart', ''); }
-    });
     persistCart();
     coachUpdate();
   }
@@ -426,31 +526,51 @@
   // Offenen Warenkorb merken: Wird die App mitten im Verkauf neu geladen, sieht Herr Putz das im Bericht.
   function persistCart() {
     if (ui.practice || !state.shift) return;
+    if (lostCart) { checkLostCart(); if (lostCart) return; } // alter Warenkorb ist noch nicht im Bericht – nicht überschreiben
     try {
-      if (ui.cartOrder.length) localStorage.setItem(CART_KEY, JSON.stringify({ s: state.shift.id, c: ui.cart, o: ui.cartOrder }));
+      if (ui.cartOrder.length) localStorage.setItem(CART_KEY, JSON.stringify({ s: state.shift.id, c: ui.cart, o: ui.cartOrder, k: accShift() ? ui.cartOp : undefined }));
       else localStorage.removeItem(CART_KEY);
     } catch (e) { /* egal */ }
   }
   function cartValue(cart, order) {
-    var amt = 0, n = 0;
-    order.forEach(function (id) { var p = product(id), q = cart[id] || 0; if (p) { amt += p.price * q; n += q; } });
-    return { amt: amt, n: n };
+    var amt = 0, n = 0, items = [];
+    order.forEach(function (id) { var p = product(id), q = cart[id] || 0; if (p && q) { amt += p.price * q; n += q; items.push([id, q, p.price]); } });
+    return { amt: amt, n: n, items: items };
   }
-  function logCancel(type, amt, n) {
-    if (!state.shift || !n) return;
-    state.cancels.push({ t: Date.now(), s: state.shift.id, type: type, amt: amt, n: n });
-    if (state.cancels.length > 3000) state.cancels.splice(0, state.cancels.length - 3000);
-    save();
+  // v = { amt, n, items }, op = Anmeldung, zu der der Warenkorb gehört.
+  // by = nur wenn jemand anderes ihn leert: dessen Anmeldung oder 'a' (Herr Putz)
+  function cancelEntry(type, v, op, by) {
+    var c = { t: Date.now(), s: state.shift.id, type: type, amt: v.amt, n: v.n, i: v.items };
+    if (op != null) c.o = op;
+    if (by != null) { c.h = 1; c.by = by; }
+    return c;
   }
+  // false = konnte nicht gespeichert werden, dann darf der Warenkorb auch nicht geändert werden.
+  function logCancel(type, v, op, by) {
+    if (!state.shift || !v.n) return true;
+    state.cancels.push(cancelEntry(type, v, op, by));
+    if (!save()) {
+      state.cancels.pop();
+      toast('NICHT gespeichert – der Warenkorb bleibt, wie er war. Bitte nochmal versuchen.', 'bad');
+      return false;
+    }
+    trimCancels();
+    return true;
+  }
+  function trimCancels() { if (state.cancels.length > 3000) state.cancels.splice(0, state.cancels.length - 3000); }
+  var lostCart = false; // true = Warenkorb von vor dem Neuladen wartet noch darauf, in den Bericht zu kommen
   function checkLostCart() {
-    var raw = null;
-    try { raw = localStorage.getItem(CART_KEY); localStorage.removeItem(CART_KEY); } catch (e) { /* egal */ }
-    if (!raw || !state.shift) return;
-    var c;
-    try { c = JSON.parse(raw); } catch (e) { return; }
-    if (!c || c.s !== state.shift.id || !c.o) return;
-    var v = cartValue(c.c || {}, c.o);
-    if (v.n) { logCancel('reload', v.amt, v.n); toast('Der offene Warenkorb wurde beim Neuladen verworfen.'); }
+    var raw = null, c = null;
+    lostCart = false;
+    try { raw = localStorage.getItem(CART_KEY); } catch (e) { /* egal */ }
+    if (!raw) return;
+    try { c = JSON.parse(raw); } catch (e) { /* kaputt → weg damit */ }
+    if (c && state.shift && c.s === state.shift.id && c.o) {
+      var v = cartValue(c.c || {}, c.o);
+      if (!logCancel('reload', v, c.k)) { lostCart = true; return; }
+      if (v.n) toast('Der offene Warenkorb wurde beim Neuladen verworfen.');
+    }
+    try { localStorage.removeItem(CART_KEY); } catch (e) { /* egal */ }
   }
 
   function setQty(id, q) {
@@ -458,8 +578,9 @@
     if (!p) return;
     if (q < 0) q = 0;
     var old = ui.cart[id] || 0;
-    if (q < old) logCancel('remove', (old - q) * p.price, old - q);
-    if (q > 0 && q > p.stock) toast('Achtung: Laut Lager nur noch ' + p.stock + '× ' + p.name, 'bad');
+    if (q < old && !logCancel('remove', { amt: (old - q) * p.price, n: old - q, items: [[id, old - q, p.price]] }, ui.op)) return;
+    if (!ui.cartOrder.length) ui.cartOp = ui.op;
+    if (q > 0 && q > p.stock && !accShift()) toast('Achtung: Laut Lager nur noch ' + p.stock + '× ' + p.name, 'bad');
     if (q === 0) {
       delete ui.cart[id];
       ui.cartOrder = ui.cartOrder.filter(function (x) { return x !== id; });
@@ -467,10 +588,15 @@
       if (!ui.cart[id]) ui.cartOrder.push(id);
       ui.cart[id] = q;
     }
-    updateCart();
+    updateCart(p);
   }
 
-  function clearCart() { ui.cart = {}; ui.cartOrder = []; updateCart(); }
+  function clearCart() {
+    ui.cart = {};
+    ui.cartOrder.forEach(updateBadge);
+    ui.cartOrder = [];
+    updateCart();
+  }
 
   // ---------- Bezahlen
   function openPay() {
@@ -519,25 +645,35 @@
         cancel: function () { closeModal(); },
         done: function () {
           if (given < total) return;
-          closeModal();
-          completeSale(total, given);
+          completeSale(total, given); // schließt das Fenster nur, wenn der Verkauf gespeichert ist
         }
       }
     };
     openModal(m);
   }
 
+  // Schlägt das Speichern fehl, wird alles zurückgedreht: Warenkorb und Bezahlen-Fenster bleiben offen, nochmal tippen genügt.
   function completeSale(total, given) {
+    var undo = [];
     var items = ui.cartOrder.map(function (id) {
       var p = product(id);
+      undo.push({ p: p, stock: p.stock });
       p.stock -= ui.cart[id];
       var it = [id, ui.cart[id], p.price];
       if (p.cost != null) it.push(p.cost); // Einkaufspreis merken (für Gewinn)
       return it;
     });
-    state.sales.push({ id: uid(), t: Date.now(), s: state.shift.id, i: items, tot: total, giv: given });
+    var sale = { id: uid(), t: Date.now(), s: state.shift.id, i: items, tot: total, giv: given };
+    if (accShift()) sale.o = ui.op;
+    state.sales.push(sale);
+    if (!save()) {
+      state.sales.pop();
+      undo.forEach(function (u) { u.p.stock = u.stock; });
+      toast('Verkauf NICHT gespeichert! Bitte nochmal tippen oder Herrn Putz holen.', 'bad');
+      return;
+    }
+    closeModal();
     if (ui.practice) ui.practice.sold++;
-    save();
     var change = given - total;
     ui.cart = {}; ui.cartOrder = [];
     render();
@@ -565,6 +701,7 @@
   // ---------- Schicht starten
   function renderStart() {
     var f = ui.flow;
+    if (f.team) return renderTeamStart();
     return topBar('Schicht starten', '<button class="btn light small" data-a="flow-cancel">Abbrechen</button>') +
       '<div class="page"><div class="card"><h2>1. Wer verkauft?</h2>' +
       '<div class="field"><label>Namen (z. B. „Lena, Tim“)</label>' +
@@ -575,27 +712,187 @@
       '<button class="btn primary big block" data-a="start-confirm">▶ Schicht starten</button></div>';
   }
 
+  // Liste zum Zählen – zeigt nie, was laut App da sein müsste
+  function countTable(ids, counts) {
+    return '<table class="list">' + ids.map(function (id) {
+      var p = product(id), v = counts[id];
+      if (!p) return '';
+      return '<tr><td><div class="thumb">' + picHtml(p) + '</div></td><td><b>' + esc(p.name) + '</b></td>' +
+        '<td class="r" style="width:170px"><button class="numbox' + (v == null ? ' pending' : '') + '" style="text-align:center" data-a="stockcount" data-id="' + id + '">' +
+        (v == null ? 'Zählen…' : v + ' Stück') + '</button></td></tr>';
+    }).join('') + '</table>';
+  }
+  function uncounted(f) { return f.ids.filter(function (id) { return f.stock[id] == null; }).length; }
+  function cashCounted(f) {
+    if (Object.keys(f.counts).length) return true;
+    toast('Bitte zuerst das Geld zählen. Kasse leer? Dann bei einer Münze 0 eintippen.', 'bad');
+    return false;
+  }
+
+  // ---------- Schicht starten mit Anmeldung (Team)
+  function startSteps() { return state.settings.openCount && ui.flow.ids.length ? 3 : 2; }
+  function renderTeamStart() {
+    var f = ui.flow, n = startSteps(), body;
+    if (f.step === 1) {
+      var ready = readyTeam();
+      body = '<div class="card"><h2>Wer verkauft?</h2>' +
+        '<p class="muted" style="margin-top:-6px">Jeder tippt auf den eigenen Namen und gibt die eigene PIN ein. Mehrere sind möglich.</p>' +
+        (ready.length ? whoButtons(ready, 'crew', f.crew) : '<p class="note-warn">Noch keine Verkäufer mit PIN. Herr Putz: Admin → Team.</p>') + '</div>' +
+        '<button class="btn primary big block" data-a="team-next"' + (f.crew.length ? '' : ' disabled') + '>Weiter ▶</button>';
+    } else if (f.step === 2) {
+      body = '<div class="card"><h2>Geld in der Kasse zählen</h2>' +
+        '<p class="muted" style="margin-top:-6px">Tippe bei jeder Münze / jedem Schein auf die Zahl und gib die Anzahl ein. Was nicht da ist, bleibt 0.</p>' +
+        renderCounter(f.counts) + '</div>' + backNext('team-next', n === 2 ? '▶ Schicht starten' : 'Weiter ▶');
+    } else {
+      var miss = uncounted(f);
+      body = '<div class="card"><h2>Ware zählen</h2><p class="muted" style="margin-top:-6px">Zählt, wie viele Stück von jedem Produkt da sind. So gehört ein alter Fehler nicht zu eurer Schicht.</p>' +
+        countTable(f.ids, f.stock) + '</div>' + backNext('team-next', miss ? 'Noch ' + miss + ' Produkte zählen' : '▶ Schicht starten', miss);
+    }
+    return topBar('Schicht starten – Schritt ' + f.step + ' von ' + n, '<button class="btn light small" data-a="flow-cancel">Abbrechen</button>') + '<div class="page">' + body + '</div>';
+  }
+  function backNext(action, label, off) {
+    return '<div class="btn-row"><button class="btn big" data-a="flow-back" style="flex:1">◀ Zurück</button>' +
+      '<button class="btn primary big" data-a="' + action + '" style="flex:2"' + (off ? ' disabled' : '') + '>' + label + '</button></div>';
+  }
+  function startTeamShift() {
+    var f = ui.flow, cash = cashFromCounts(f.counts), counted = startSteps() === 3;
+    var ok = commit(function () {
+      var now = Date.now(), id = uid();
+      state.shift = {
+        id: id, start: now, acc: 1, sellers: f.crew.map(function (c) { return c[1]; }).join(', '),
+        startCash: cash, startExpected: state.cashExpected, cash: [],
+        crew: f.crew, ses: [{ p: f.crew[0][0], n: f.crew[0][1], a: now }],
+        // [Produkt, laut App, gezählt (null = nicht gezählt), wird verkauft]
+        open: listed().map(function (p) {
+          var c = counted && f.stock[p.id] != null ? f.stock[p.id] : null, row = [p.id, p.stock, c, p.active ? 1 : 0];
+          if (c != null) {
+            if (c !== p.stock) logMove({ type: 'open', pid: p.id, qty: c - p.stock, s: id, o: 0, note: 'Zählung Schichtstart' });
+            p.stock = c; p.cnt = now;
+          }
+          return row;
+        })
+      };
+    });
+    if (!ok) return;
+    ui.op = 0; ui.cartOp = null; ui.flow = null; ui.view = 'sell';
+    render(); toast('Schicht gestartet – viel Erfolg!', 'ok');
+  }
+
+  // ---------- Kasse gesperrt / Wechsel
+  function whoButtons(list, action, crew) {
+    var inCrew = {};
+    (crew || []).forEach(function (c) { inCrew[c[0]] = true; });
+    return '<div class="who">' + list.map(function (p) {
+      var sec = L.pinStatus(state.team.sec[p.id], Date.now()).locked;
+      return '<button class="btn' + (inCrew[p.id] ? ' ok' : '') + '" data-a="' + action + '" data-id="' + p.id + '">' + (sec ? '⏳ ' : inCrew[p.id] ? '✔ ' : '👤 ') + esc(p.name) + '</button>';
+    }).join('') + '</div>';
+  }
+  function splitTeam(skip) {
+    var crew = {}, r = { crew: [], rest: [] };
+    state.shift.crew.forEach(function (c) { crew[c[0]] = true; });
+    readyTeam().forEach(function (p) { if (p.id !== skip) (crew[p.id] ? r.crew : r.rest).push(p); });
+    return r;
+  }
+  function cartOwner() { return ui.cartOrder.length && ui.cartOp != null ? state.shift.ses[ui.cartOp] : null; }
+  function renderLock() {
+    var t = splitTeam(), own = cartOwner();
+    return topBar('Kasse gesperrt', helpBtn() + '<button class="btn light small" data-a="admin">🔒 Admin</button>') +
+      '<div class="page"><div class="center-box card" style="text-align:center"><div class="big-emoji">🔒</div><h2>Wer verkauft jetzt?</h2>' +
+      '<p class="muted">Tippe auf deinen Namen und gib deine PIN ein. Die Schicht läuft weiter, alles ist gespeichert.</p>' +
+      (own ? '<p class="note">🛒 Im Warenkorb liegt noch ein offener Verkauf von <b>' + esc(own.n) + '</b>.</p>' : '') +
+      (t.crew.length ? whoButtons(t.crew, 'sign-in') : '') +
+      (t.rest.length ? '<h3>＋ Neu in dieser Schicht</h3>' + whoButtons(t.rest, 'sign-in') : '') +
+      (t.crew.length || t.rest.length ? '' : '<p class="note-warn">Keine Verkäufer mit PIN. Herr Putz: Admin → Team.</p>') + '</div></div>';
+  }
+  function operatorBox() {
+    var e = state.shift.ses[ui.op], t = splitTeam(e.p);
+    openModal({
+      render: function () {
+        return '<h2>👤 ' + esc(e.n) + ' ist an der Kasse</h2><p class="muted" style="margin-top:-6px">seit ' + fmtTime(e.a) + '</p>' +
+          '<button class="btn primary big block" data-a="lock">🔒 Kasse sperren</button>' +
+          (t.crew.length || t.rest.length ? '<h3>⇄ Kasse übergeben an</h3>' + whoButtons(t.crew.concat(t.rest), 'sign-in') : '') +
+          '<button class="btn block" style="margin-top:14px" data-a="close">Zurück zum Verkauf</button>';
+      },
+      on: {
+        lock: function () { closeAllModals(); lockRegister('l'); },
+        'sign-in': function (el) { signIn(el.getAttribute('data-id')); },
+        close: function () { closeModal(); }
+      }
+    });
+  }
+  function closeAllModals() { ui.modals = []; renderModal(); }
+  // Gesperrt wird immer, auch wenn das Speichern gerade nicht klappt (dann endet die Anmeldung mit der nächsten)
+  function lockRegister(why) {
+    commit(function () { endSession(why); });
+    ui.op = null; ui.view = 'sell';
+    render();
+  }
+  function signIn(pid) {
+    sellerPin(pid, function () {
+      var own = cartOwner();
+      if (own && own.p !== pid) askCart(pid, own); else startSession(pid);
+    });
+  }
+  // Ein offener Warenkorb wechselt nie still den Besitzer
+  function askCart(pid, own) {
+    var v = cartValue(ui.cart, ui.cartOrder);
+    openModal({
+      render: function () {
+        return '<h2>🛒 Offener Warenkorb</h2><p><b>' + esc(own.n) + '</b> hat noch ' + plural(v.n, 'Artikel', 'Artikel') + ' (' + eur(v.amt) + ') im Warenkorb. Was soll damit passieren?</p>' +
+          '<button class="btn primary big block" data-a="take">Übernehmen und weiter verkaufen</button>' +
+          '<button class="btn block" style="margin-top:10px" data-a="drop">Warenkorb leeren</button>' +
+          '<button class="btn block" style="margin-top:10px" data-a="no">Doch nicht wechseln</button><p class="muted sub" style="margin-top:10px">Beides steht im Schicht-Bericht.</p>';
+      },
+      on: {
+        take: function () { startSession(pid, [v.amt, v.n, ui.cartOp]); },
+        drop: function () { startSession(pid, null, v); },
+        no: function () { closeModal(); }
+      }
+    });
+  }
+  // take = offenen Warenkorb übernehmen, drop = leeren. Anmeldung und Eintrag im Bericht werden zusammen gespeichert:
+  // Klappt das nicht, bleiben Warenkorb und bisherige Anmeldung, und nochmal tippen trägt nichts doppelt ein.
+  function startSession(pid, take, drop) {
+    var ok = commit(function () {
+      var sh = state.shift, now = Date.now(), name = profile(pid).name;
+      endSession('x');
+      if (!sh.crew.some(function (c) { return c[0] === pid; })) { sh.crew.push([pid, name, now]); sh.sellers += ', ' + name; }
+      var e = { p: pid, n: name, a: now };
+      if (take) e.tk = take;
+      sh.ses.push(e);
+      if (drop) { state.cancels.push(cancelEntry('clear', drop, ui.cartOp, sh.ses.length - 1)); trimCancels(); }
+    });
+    if (!ok) return;
+    ui.op = state.shift.ses.length - 1;
+    if (drop) { ui.cart = {}; ui.cartOrder = []; }
+    ui.cartOp = ui.op; persistCart();
+    ui.view = 'sell';
+    closeAllModals(); render();
+    toast('👤 ' + state.shift.ses[ui.op].n + ' ist jetzt an der Kasse', 'ok');
+  }
+
   // ---------- Schicht beenden
+  function openEnd(admin) {
+    var sh = state.shift, ids;
+    if (sh.acc) ids = L.trackedProducts(sh, state.products, L.stockFlow(state.moves, sh.id), shiftSummary(sh).items).map(function (p) { return p.id; });
+    else ids = state.settings.requireStockCount ? sellable().map(function (p) { return p.id; }) : [];
+    ui.flow = { step: 1, counts: {}, stock: {}, ids: ids, admin: !!admin };
+    ui.view = 'end'; render();
+  }
   function renderEnd() {
     var f = ui.flow;
-    var head = topBar('Schicht beenden – Schritt ' + f.step + ' von ' + (state.settings.requireStockCount ? 2 : 1),
-      '<button class="btn light small" data-a="flow-cancel">Zurück zum Verkauf</button>');
+    var head = topBar('Schicht beenden – Schritt ' + f.step + ' von ' + (f.ids.length ? 2 : 1),
+      '<button class="btn light small" data-a="flow-cancel">' + (f.admin ? 'Abbrechen' : 'Zurück zum Verkauf') + '</button>');
     if (f.step === 1) {
       return head + '<div class="page"><div class="card"><h2>Geld in der Kasse zählen</h2>' +
         '<p class="muted" style="margin-top:-6px">Zählt das ganze Geld in der Kasse genau. Ehrlich zählen – die App vergleicht das mit den Verkäufen.</p>' +
         renderCounter(f.counts) + '</div>' +
         '<button class="btn primary big block" data-a="end-next">Weiter ▶</button></div>';
     }
-    var rows = sellable().map(function (p) {
-      var v = f.stock[p.id];
-      return '<tr><td><div class="thumb">' + picHtml(p) + '</div></td><td><b>' + esc(p.name) + '</b></td>' +
-        '<td class="r" style="width:170px"><button class="numbox' + (v == null ? ' pending' : '') + '" style="text-align:center" data-a="stockcount" data-id="' + p.id + '">' +
-        (v == null ? 'Zählen…' : v + ' Stück') + '</button></td></tr>';
-    }).join('');
-    var missing = sellable().filter(function (p) { return f.stock[p.id] == null; }).length;
+    var missing = uncounted(f);
     return head + '<div class="page"><div class="card"><h2>Lager zählen</h2>' +
       '<p class="muted" style="margin-top:-6px">Zählt, wie viele Stück von jedem Produkt noch da sind.</p>' +
-      '<table class="list">' + rows + '</table></div>' +
+      countTable(f.ids, f.stock) + '</div>' +
       '<div class="btn-row"><button class="btn big" data-a="end-back" style="flex:1">◀ Zurück</button>' +
       '<button class="btn primary big" data-a="end-finish" style="flex:2"' + (missing ? ' disabled' : '') + '>' +
       (missing ? 'Noch ' + missing + ' Produkte zählen' : '✔ Schicht abschließen') + '</button></div></div>';
@@ -614,37 +911,41 @@
   }
 
   function finishShift() {
-    var sh = state.shift;
-    var f = ui.flow;
-    var counted = cashFromCounts(f.counts);
-    var sum = shiftSummary(sh);
-    var stockDiffs = [];
-    if (state.settings.requireStockCount) {
-      sellable().forEach(function (p) {
-        var c = f.stock[p.id];
-        if (c == null) return;
-        var d = c - p.stock;
-        stockDiffs.push([p.id, p.stock, c]);
-        if (d !== 0) logMove({ type: 'count', pid: p.id, qty: d, note: 'Inventur Schichtende' });
-        p.stock = c;
-      });
-    }
-    var closed = {
-      id: sh.id, start: sh.start, end: Date.now(), sellers: sh.sellers,
-      startCash: sh.startCash, startExpected: sh.startExpected, cash: sh.cash || [],
-      revenue: sum.revenue, count: sum.count, voids: sum.voids, voidSum: sum.voidSum,
-      expected: sum.expected, counted: counted, diff: counted - sum.expected,
-      counts: f.counts, stock: stockDiffs, items: sum.items,
-      checks: sh.checks || [], cancels: L.cancelSummary(state.cancels, sh.id)
-    };
-    state.shifts.push(closed);
-    state.cashExpected = counted;
-    state.shift = null;
-    save();
+    if (!commit(closeShift)) return; // Zählung bleibt stehen, nochmal tippen genügt
+    ui.op = null; ui.cartOp = null;
     dailySnapshot();
     ui.flow = null; ui.cart = {}; ui.cartOrder = [];
     ui.view = 'ended';
     render();
+  }
+  function closeShift() {
+    var sh = state.shift, f = ui.flow, now = Date.now(), by = f.admin ? 'a' : ui.op;
+    var counted = cashFromCounts(f.counts);
+    var sum = shiftSummary(sh);
+    // Zeilen-Aufbau siehe L.stockRow. Name und Preis werden mitgespeichert, damit der Bericht später gleich bleibt.
+    var rows = sh.acc ? L.reconcile(sh, state.products, state.moves, sum.items, f.stock)
+      : f.ids.filter(function (id) { return product(id) && f.stock[id] != null; }).map(function (id) { var p = product(id); return [id, p.stock, f.stock[id], p.name, p.price]; });
+    rows.forEach(function (r) {
+      var p = product(r[0]), d = r[2] - p.stock;
+      if (r[2] == null) return;
+      if (d !== 0) logMove({ type: 'count', pid: p.id, qty: d, o: by == null ? undefined : by, note: 'Inventur Schichtende' });
+      p.stock = r[2]; p.cnt = now;
+    });
+    var closed = {
+      id: sh.id, start: sh.start, end: now, sellers: sh.sellers,
+      startCash: sh.startCash, startExpected: sh.startExpected, cash: sh.cash || [],
+      revenue: sum.revenue, count: sum.count, voids: sum.voids, voidSum: sum.voidSum,
+      expected: sum.expected, counted: counted, diff: counted - sum.expected,
+      counts: f.counts, stock: rows, items: sum.items,
+      checks: sh.checks || [], cancels: L.cancelSummary(state.cancels, sh.id),
+      rev: [] // Prüfungen von Herrn Putz kommen hier dazu, die Zahlen oben ändern sich nie
+    };
+    if (sh.fix) closed.fix = sh.fix;
+    if (sh.countedVoids) closed.countedVoids = sh.countedVoids;
+    if (sh.acc) { endSession('e'); closed.acc = 1; closed.crew = sh.crew; closed.ses = sh.ses; closed.by = by; }
+    state.shifts.push(closed);
+    state.cashExpected = counted;
+    state.shift = null;
   }
 
   // ------------------------------------------------------------------ Admin
@@ -654,45 +955,131 @@
       '</b> gesperrt.</p><p class="muted">Herr Putz sieht beim nächsten Login, wann es falsche Versuche gab.</p>');
   }
 
-  function askPin(onOk) {
-    var lock = L.pinStatus(state.sec, Date.now());
-    if (lock.locked) { showPinLocked(lock.wait); return; }
-    var buf = '';
-    openModal({
+  // Ziffernfeld für PINs. onOk(pin, pad) – die Prüfung dauert einen Moment, solange ist das Feld gesperrt.
+  function pinPad(opts) {
+    var buf = '', busy = false;
+    var m = {
       render: function () {
         var dots = '';
         for (var i = 0; i < buf.length; i++) dots += '●';
-        return '<h2>🔒 Admin-PIN</h2><div class="np-display" style="text-align:center;letter-spacing:8px">' + (dots || '&nbsp;') + '</div>' +
+        return '<h2>' + esc(opts.title) + '</h2>' + (opts.hint ? '<p class="muted" style="margin-top:-6px">' + esc(opts.hint) + '</p>' : '') +
+          '<div class="np-display" style="text-align:center;letter-spacing:8px">' + (busy ? '<span class="pin-busy">Moment …</span>' : dots || '&nbsp;') + '</div>' +
           '<div class="np">' + ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(function (k) { return '<button data-a="k" data-k="' + k + '">' + k + '</button>'; }).join('') +
-          '<button data-a="cancel">✕</button><button data-a="k" data-k="0">0</button><button data-a="del">⌫</button></div>' +
-          '<button class="btn ok block big" style="margin-top:12px" data-a="ok">Entsperren</button>';
+          (opts.forced ? '<span></span>' : '<button data-a="cancel" aria-label="Abbrechen">✕</button>') +
+          '<button data-a="k" data-k="0">0</button><button data-a="del" aria-label="Ziffer löschen">⌫</button></div>' +
+          '<button class="btn ok block big" style="margin-top:12px" data-a="ok">' + esc(opts.ok || 'OK') + '</button>';
       },
       on: {
-        k: function (el) { if (buf.length < 8) { buf += el.getAttribute('data-k'); renderModal(); } },
-        del: function () { buf = buf.slice(0, -1); renderModal(); },
+        k: function (el) { if (!busy && buf.length < 8) { buf += el.getAttribute('data-k'); renderModal(); } },
+        del: function () { if (!busy) { buf = buf.slice(0, -1); renderModal(); } },
         cancel: function () { closeModal(); },
         ok: function () {
-          if (buf === state.pin) {
+          if (busy) return;
+          if (buf.length < 4) { toast('Mindestens 4 Ziffern', 'bad'); return; }
+          opts.onOk(buf, pad);
+        }
+      }
+    };
+    var pad = {
+      open: function () { return topModal() === m; },
+      busy: function () { busy = true; buf = ''; renderModal(); },
+      again: function (msg) { busy = false; buf = ''; if (pad.open()) { renderModal(); toast(msg, 'bad'); } },
+      close: function () { closeModal(); }
+    };
+    openModal(m);
+  }
+  var NO_CRYPTO = 'Dieses Gerät kann PINs gerade nicht sicher prüfen. Bitte die App über die normale https-Adresse öffnen.';
+
+  // PIN prüfen, Fehlversuche mitzählen, nach 5 falschen sperren.
+  // who = { raw | cred, get, set (Zähler), lock (Sperrzeit), locked(Restzeit), right() }
+  function tryPin(pin, pad, who) {
+    function result(right) {
+      if (L.pinStatus(who.get(), Date.now()).locked) right = false; // inzwischen gesperrt
+      else if (!right) { who.set(L.pinFailed(who.get(), Date.now(), who.lock)); save(); }
+      if (!pad.open()) return; // Fenster ist zu (abgebrochen oder automatisch gesperrt) → richtige PIN öffnet nichts mehr
+      if (right) { pad.close(); who.right(); return; }
+      var st = L.pinStatus(who.get(), Date.now());
+      if (st.locked) { pad.close(); who.locked(st.wait); return; }
+      pad.again('Falsche PIN – noch ' + plural(5 - who.get().fails, 'Versuch', 'Versuche'));
+    }
+    if (!who.cred) { result(pin === who.raw); return; }
+    if (!AUTH.available()) { pad.again(NO_CRYPTO); return; }
+    pad.busy();
+    AUTH.verify(pin, who.cred).then(result, function () { pad.again(NO_CRYPTO); });
+  }
+
+  function askPin(onOk, title) {
+    var lock = L.pinStatus(state.sec, Date.now());
+    if (lock.locked) { showPinLocked(lock.wait); return; }
+    pinPad({
+      title: title || '🔒 Admin-PIN', ok: 'Entsperren',
+      onOk: function (pin, pad) {
+        tryPin(pin, pad, {
+          raw: state.pin, cred: state.adminCred, locked: showPinLocked,
+          get: function () { return state.sec; }, set: function (s) { state.sec = s; },
+          right: function () {
             var r = L.pinSucceeded(state.sec);
             state.sec = r.sec;
-            ui.pinAlert = r.unseen.length ? r.unseen : null;
-            save(); closeModal(); onOk();
-            return;
+            if (r.unseen.length) ui.pinAlert = r.unseen;
+            save(); // auch bei vollem Speicher rein – nur hier kann Herr Putz Platz schaffen
+            hashOldPin(pin);
+            if (state.team.on && pinIsDefault()) { changePin(onOk, true); return; } // Start-PIN reicht mit Team nicht
+            onOk();
           }
-          buf = '';
-          state.sec = L.pinFailed(state.sec, Date.now());
-          save();
-          var now = L.pinStatus(state.sec, Date.now());
-          if (now.locked) { closeModal(); showPinLocked(now.wait); return; }
-          renderModal();
-          toast('Falsche PIN – noch ' + plural(5 - state.sec.fails, 'Versuch', 'Versuche'), 'bad');
-        }
+        });
+      }
+    });
+  }
+  // Ältere Versionen haben die Admin-PIN lesbar gespeichert. Beim ersten richtigen Login wird daraus ein Prüfwert.
+  function hashOldPin(pin) {
+    if (state.adminCred || pin === START_PIN || !AUTH.available()) return;
+    AUTH.create(pin).then(function (cred) {
+      if (!state.adminCred && state.pin === pin) commit(function () { state.adminCred = cred; delete state.pin; }, '');
+    }, function () { /* bleibt wie bisher, nächster Login versucht es wieder */ });
+  }
+
+  // Neue PIN zweimal eintippen → cb(Prüfwert). Die PIN selbst wird nirgends gespeichert.
+  function askNewPin(opts, cb) {
+    if (!AUTH.available()) { infoBox('PIN geht hier nicht', '<p>' + NO_CRYPTO + '</p>'); return; }
+    pinPad({
+      title: opts.title, hint: opts.hint, forced: opts.forced,
+      onOk: function (first, pad) {
+        if (first === START_PIN) { pad.again('Bitte nicht 1234 – die kennt jeder'); return; }
+        pad.close();
+        pinPad({
+          title: 'PIN wiederholen', hint: opts.title, forced: opts.forced,
+          onOk: function (pin, pad2) {
+            if (pin !== first) { pad2.close(); toast('PINs sind nicht gleich – nochmal versuchen', 'bad'); askNewPin(opts, cb); return; }
+            pad2.busy();
+            AUTH.create(pin).then(function (cred) { if (pad2.open()) { pad2.close(); cb(cred); } }, function () { pad2.again(NO_CRYPTO); });
+          }
+        });
+      }
+    });
+  }
+
+  function sellerPin(pid, onOk) {
+    var p = profile(pid);
+    function isLocked(wait) {
+      infoBox('⏳ Kurz gesperrt', '<p>Zu viele falsche PINs für <b>' + esc(p.name) + '</b>. In ' + plural(Math.max(1, Math.ceil(wait / 60000)), 'Minute', 'Minuten') +
+        ' geht es wieder.</p><p class="muted">PIN vergessen? Herr Putz kann im Admin-Bereich unter „Team“ eine neue vergeben.</p>');
+    }
+    var lock = L.pinStatus(state.team.sec[pid], Date.now());
+    if (lock.locked) { isLocked(lock.wait); return; }
+    pinPad({
+      title: '👤 ' + p.name, hint: 'Gib deine eigene PIN ein.', ok: 'Anmelden',
+      onOk: function (pin, pad) {
+        tryPin(pin, pad, {
+          cred: p.cred, lock: SELLER_LOCK_MS, locked: isLocked,
+          get: function () { return state.team.sec[pid]; }, set: function (s) { state.team.sec[pid] = s; },
+          right: function () { delete state.team.sec[pid]; onOk(); }
+        });
       }
     });
   }
 
   var ADMIN_TABS = [['overview', 'Übersicht'], ['stats', 'Statistik'], ['products', 'Produkte & Preise'], ['stock', 'Lager'], ['shopping', 'Einkauf'],
-    ['shifts', 'Schichten'], ['sales', 'Verkäufe'], ['settings', 'Einstellungen']];
+    ['shifts', 'Schichten'], ['sales', 'Verkäufe'], ['team', 'Team'], ['settings', 'Einstellungen']];
 
   function renderAdmin() {
     var tabs = '<div class="tabs" data-ind="tabs">' + ADMIN_TABS.map(function (t) {
@@ -700,9 +1087,9 @@
     }).join('') + '<i class="ind"></i></div>';
     var body = {
       overview: adminOverview, stats: adminStats, products: adminProducts, stock: adminStock, shopping: adminShopping,
-      shifts: adminShifts, sales: adminSales, settings: adminSettings
+      shifts: adminShifts, sales: adminSales, team: adminTeam, settings: adminSettings
     }[ui.adminTab]();
-    var pinWarn = state.pin === '1234'
+    var pinWarn = pinIsDefault()
       ? '<div class="card warnbox"><b>⚠ Die PIN ist noch 1234.</b> Bitte unter „Einstellungen“ ändern, sonst kommen Schüler in den Admin-Bereich.</div>' : '';
     var alert = ui.pinAlert
       ? '<div class="card warnbox"><b>⚠ ' + plural(ui.pinAlert.length, 'falscher PIN-Versuch', 'falsche PIN-Versuche') + '</b> seit dem letzten Login (' +
@@ -717,13 +1104,34 @@
     if (d === 0) return '<span class="pill ok">stimmt</span>';
     return '<span class="pill ' + (d < 0 ? 'bad' : 'warn') + '">' + signedEur(d) + '</span>';
   }
-  function stockLossOf(sh) {
-    var n = 0, val = 0;
-    (sh.stock || []).forEach(function (s) {
-      var d = s[2] - s[1];
-      if (d < 0) { n += -d; var p = product(s[0]); val += -d * (p ? p.price : 0); }
-    });
-    return { n: n, val: val };
+  function qtyPill(d) {
+    if (d == null) return '<span class="pill warn">nicht gezählt</span>';
+    return d === 0 ? '<span class="pill ok">0</span>' : '<span class="pill ' + (d < 0 ? 'bad' : 'warn') + '">' + (d > 0 ? '+' : '') + d + '</span>';
+  }
+  var STATE_PILL = { open: '<span class="pill warn">noch zu klären</span>', done: '<span class="pill ok">geprüft</span>', ok: '', old: '' };
+  // Kurzfassung einer Schicht: was passt nicht? (ohne Namen – eine Abweichung gehört zur Schicht, nicht zu einer Person)
+  function issueText(sh) {
+    var i = L.shiftIssues(sh, priceOf), out = [];
+    if (i.cash) out.push('Kasse ' + signedEur(i.cash));
+    if (i.missing) out.push(i.missing + ' Stück fehlen');
+    if (i.surplus) out.push(i.surplus + ' Stück zu viel');
+    if (i.uncounted.length) out.push(plural(i.uncounted.length, 'Produkt', 'Produkte') + ' nicht gezählt');
+    if (i.fixCount) out.push('Bestand ' + i.fixCount + '× von Hand korrigiert (' + [i.fixDown ? '−' + i.fixDown : '', i.fixUp ? '+' + i.fixUp : ''].filter(Boolean).join(' / ') + ')');
+    if (i.countedVoids.length) out.push('Nach Zählung storniert: ' + i.countedVoids.reduce(function (n, v) { return n + v[2]; }, 0) + ' Stück');
+    if (i.openCash) out.push('Kasse am Anfang ' + signedEur(i.openCash));
+    if (i.openGoods.length) out.push('Ware am Anfang: ' + plural(i.openGoods.length, 'Produkt', 'Produkte') + ' anders');
+    return out.join(' · ');
+  }
+  var NEUTRAL = 'Eine Abweichung gehört zur ganzen Schicht, nicht zu einer Person. Häufige Gründe: verzählt, falsch herausgegeben, vergessen einzutippen, Ware kaputt.';
+  function openIssuesCard() {
+    var open = state.shifts.filter(function (sh) { return L.reviewState(sh) === 'open'; });
+    if (!open.length) return '';
+    return '<div class="card warnbox" data-card="issues"><div class="chart-head"><h2>🔎 Noch zu klären: ' + plural(open.length, 'Schicht', 'Schichten') + '</h2>' +
+      (open.length > 4 ? '<button class="btn small" data-a="issues-all">Alle zeigen</button>' : '') + '</div><p class="muted sub">' + NEUTRAL + '</p>' +
+      open.slice(-4).reverse().map(function (sh) {
+        return '<div class="setup-item"><span class="t"><b>' + fmtDate(sh.start) + ' ' + fmtTime(sh.start) + '</b><br><small>' + issueText(sh) + '</small></span>' +
+          '<button class="btn small" data-a="shift-detail" data-id="' + sh.id + '">Ansehen</button></div>';
+      }).join('') + '</div>';
   }
 
   function adminOverview() {
@@ -732,7 +1140,7 @@
     state.sales.forEach(function (s) { if (!s.voided && dayKey(s.t) === today) { rev += s.tot; cnt++; } });
     var diffSum = 0, lossN = 0;
     var last = state.shifts.slice(-30);
-    last.forEach(function (sh) { diffSum += sh.diff; lossN += stockLossOf(sh).n; });
+    last.forEach(function (sh) { diffSum += sh.diff; lossN += L.shiftLoss(sh, priceOf).items; });
     var low = listed().filter(function (p) { return p.active && p.stock <= state.settings.lowStock; });
     var html = '';
     if (backupIsDue()) {
@@ -744,7 +1152,7 @@
     if (storageUsed() > 3.5 * 1024 * 1024) {
       html += '<div class="card warnbox"><b>⚠ Speicher fast voll.</b> Bitte ein Backup machen und unter „Einstellungen“ alte Verkäufe löschen.</div>';
     }
-    html += setupCard();
+    html += openIssuesCard() + setupCard();
     html += '<div class="stats">' +
       '<div class="stat"><div class="l">Umsatz heute</div><div class="v">' + eur(rev) + '</div></div>' +
       '<div class="stat"><div class="l">Verkäufe heute</div><div class="v">' + cnt + '</div></div>' +
@@ -758,11 +1166,14 @@
       html += '<div class="card"><div class="chart-head"><h2>Offene Schicht</h2>' +
         '<button class="btn primary small" data-a="spot-check">🔎 Spontan-Kontrolle</button></div>' +
         '<p>👤 <b>' + esc(state.shift.sellers) + '</b> seit ' + fmtTime(state.shift.start) +
+        (accShift() ? '<br>An der Kasse: <b>' + (locked() ? 'niemand (gesperrt)' : esc(state.shift.ses[ui.op].n)) + '</b>' : '') +
         '<br>Bisher verkauft: <b>' + eur(s.revenue) + '</b> (' + plural(s.count, 'Verkauf', 'Verkäufe') + ')' +
         '<br>Soll in der Kasse jetzt: <b>' + eur(s.expected) + '</b>' +
         '<br>Abgebrochene Warenkörbe: <b>' + cs.total.count + '</b>' + (cs.total.count ? ' (' + eur(cs.total.sum) + ')' : '') +
         (checks.length ? '<br>Kontrollen: ' + checks.map(function (c) { return fmtTime(c.t) + ' ' + diffPill(c.diff); }).join(' ') : '') + '</p>' +
-        '<p class="muted sub">Spontan-Kontrolle = die Kasse jetzt sofort zählen und mit dem Soll vergleichen. Am besten unangekündigt.</p></div>';
+        '<p class="muted sub">Spontan-Kontrolle = die Kasse jetzt sofort zählen und mit dem Soll vergleichen. Am besten unangekündigt.</p>' +
+        '<div class="btn-row"><button class="btn small" data-a="activity" data-id="' + state.shift.id + '">🕘 Ablauf ansehen</button>' +
+        (accShift() ? '<button class="btn small" data-a="admin-end">⏹ Schicht selbst beenden</button>' : '') + '</div></div>';
     }
     if (low.length) {
       html += '<div class="card"><h2>⚠ Wenig auf Lager</h2>' + low.map(function (p) {
@@ -777,28 +1188,45 @@
     if (!list.length) return '<p class="muted">Noch keine abgeschlossenen Schichten.</p>';
     return '<table class="list"><tr><th>Datum</th><th>Verkäufer</th><th class="r">Umsatz</th><th class="r">Kasse</th><th class="r">Ware fehlt</th><th></th></tr>' +
       list.map(function (sh) {
-        var loss = stockLossOf(sh);
-        return '<tr><td>' + fmtDate(sh.start) + '<br><small class="muted">' + fmtTime(sh.start) + '–' + fmtTime(sh.end) + '</small></td>' +
+        var loss = L.shiftLoss(sh, priceOf), pill = STATE_PILL[L.reviewState(sh)];
+        return '<tr><td>' + fmtDate(sh.start) + '<br><small class="muted">' + fmtTime(sh.start) + '–' + fmtTime(sh.end) + '</small>' + (pill ? '<br>' + pill : '') + '</td>' +
           '<td>' + esc(sh.sellers) + '</td><td class="r">' + eur(sh.revenue) + '</td>' +
           '<td class="r">' + diffPill(sh.diff) + '</td>' +
-          '<td class="r">' + (loss.n ? '<span class="pill bad">' + loss.n + ' Stk</span>' : '<span class="pill ok">0</span>') + '</td>' +
+          '<td class="r">' + (loss.items ? '<span class="pill bad">' + loss.items + ' Stk</span>' : '<span class="pill ok">0</span>') + '</td>' +
           '<td class="r"><button class="btn small" data-a="shift-detail" data-id="' + sh.id + '">Details</button></td></tr>';
       }).join('') + '</table>';
   }
 
   function adminShifts() {
-    var start = state.shifts.slice().reverse();
-    return '<div class="card"><h2>Alle Schichten</h2>' +
+    var only = ui.shiftFilter === 'open';
+    var list = only ? state.shifts.filter(function (sh) { return L.reviewState(sh) === 'open'; }) : state.shifts;
+    var shown = list.slice(-ui.shiftShown).reverse();
+    return '<div class="card"><h2>Schichten</h2>' +
+      '<div class="seg" data-ind="shifts">' + [['all', 'Alle'], ['open', 'Noch zu klären']].map(function (x) {
+        return '<button class="' + (ui.shiftFilter === x[0] ? 'on' : '') + '" data-a="shift-filter" data-v="' + x[0] + '">' + x[1] + '</button>';
+      }).join('') + '<i class="ind"></i></div>' +
       '<p class="muted" style="margin-top:-6px"><b>Kasse</b>: gezähltes Geld minus erwartetes Geld (Anfangsgeld + Verkäufe). ' +
-      'Minus = Geld fehlt. <b>Ware fehlt</b>: Stück, die beim Zählen weniger da waren als laut Verkäufen da sein müssten.</p>' +
-      shiftTable(start) + '</div>';
+      'Minus = Geld fehlt. <b>Ware fehlt</b>: Stück, die beim Zählen weniger da waren als laut App da sein müssten.</p>' +
+      (only && !list.length ? '<p class="big-ok">✅ Nichts offen.</p>' : shiftTable(shown)) +
+      (list.length > shown.length ? '<button class="btn block" style="margin-top:12px" data-a="shift-more">Ältere zeigen (noch ' + (list.length - shown.length) + ')</button>' : '') + '</div>';
   }
 
   function shiftDetail(id) {
-    var sh = null;
-    state.shifts.forEach(function (s) { if (s.id === id) sh = s; });
-    if (!sh) return;
-    var html = '<p>👤 <b>' + esc(sh.sellers) + '</b><br>' + fmtDT(sh.start) + ' – ' + fmtTime(sh.end) + '</p>';
+    openModal({
+      wide: true,
+      render: function () { return shiftHtml(shiftById(id)); },
+      on: {
+        activity: function () { activityBox(id); },
+        review: function () { askPin(function () { reviewEditor(id); }, '🔎 Prüfen: Admin-PIN nochmal eingeben'); },
+        close: function () { closeModal(); }
+      }
+    });
+  }
+  function shiftHtml(sh) {
+    var st = L.reviewState(sh), issues = L.shiftIssues(sh, priceOf);
+    var html = '<h2>Schicht vom ' + fmtDate(sh.start) + '</h2><p>👤 <b>' + esc(sh.sellers) + '</b><br>' + fmtDT(sh.start) + ' – ' + fmtTime(sh.end) + (sh.by === 'a' ? ' (beendet von Herrn Putz)' : '') + '</p>';
+    if (issues.any) html += '<div class="note">' + (STATE_PILL[st] ? STATE_PILL[st] + ' ' : '') + '<b>' + issueText(sh) + '</b><br><small class="muted">' + NEUTRAL + '</small></div>';
+    html += reviewsHtml(sh);
     html += '<h3>Kasse</h3><table class="list">' +
       '<tr><td>Anfangsgeld (gezählt beim Start)</td><td class="r">' + eur(sh.startCash) + '</td></tr>' +
       (sh.startExpected != null && sh.startExpected !== sh.startCash
@@ -810,8 +1238,18 @@
       '<tr><td><b>Differenz</b></td><td class="r">' + diffPill(sh.diff) + '</td></tr>' +
       (sh.voids ? '<tr><td>Stornierte Verkäufe</td><td class="r">' + sh.voids + ' (' + eur(sh.voidSum) + ')</td></tr>' : '') +
       '</table>';
+    html += goodsHtml(sh, issues);
+    if (issues.countedVoids.length) {
+      html += '<h3>Nach der Zählung storniert</h3><p>' + issues.countedVoids.map(function (v) {
+        return v[2] + '× ' + esc(v[1]);
+      }).join(', ') + '</p><p class="muted sub">Der gezählte Bestand blieb beim Storno unverändert. Bitte prüfen, ob die Ware zurückkam und das Geld richtig ausgezahlt wurde.</p>';
+    }
+    if (issues.fixes.length) {
+      html += '<h3>Während der Schicht von Hand korrigiert</h3><p class="muted sub">Herr Putz hat hier den Bestand geändert. Das zählt nicht als fehlende Ware, kann aber einen Unterschied verdecken. Deshalb bitte kurz nachsehen, woran es lag.</p>' +
+        table(['Produkt', 'Wie oft', 'weniger', 'mehr'], issues.fixes.map(function (f) { return [rowName(f), f.count + '×', f.down ? '−' + f.down : '·', f.up ? '+' + f.up : '·']; }));
+    }
     var itemIds = Object.keys(sh.items || {});
-    if (itemIds.length) {
+    if (itemIds.length && !(sh.stock || []).some(function (s) { return s.length > 5; })) {
       html += '<h3>Verkaufte Artikel</h3><table class="list">' + itemIds.map(function (pid) {
         return '<tr><td>' + esc(pName(pid)) + '</td><td class="r">' + sh.items[pid] + '×</td></tr>';
       }).join('') + '</table>';
@@ -827,17 +1265,221 @@
         [['clear', 'Warenkorb geleert'], ['remove', 'Artikel wieder rausgenommen'], ['reload', 'App mitten im Verkauf neu geladen']].map(function (x) {
           var c = sh.cancels[x[0]];
           return c.count ? '<tr><td>' + x[1] + '</td><td class="r">' + c.count + '×</td><td class="r">' + plural(c.items, 'Stück', 'Stück') + '</td><td class="r">' + eur(c.sum) + '</td></tr>' : '';
-        }).join('') + '</table><p class="muted sub">Ein paar Korrekturen sind normal. Viele abgebrochene Warenkörbe + fehlendes Geld = genauer hinschauen.</p>';
+        }).join('') + '</table><p class="muted sub">Ein paar Korrekturen sind normal.</p>';
     }
-    if (sh.stock && sh.stock.length) {
-      html += '<h3>Lager-Zählung</h3><table class="list"><tr><th>Produkt</th><th class="r">Soll</th><th class="r">Gezählt</th><th class="r">Differenz</th></tr>' +
-        sh.stock.map(function (s) {
-          var d = s[2] - s[1];
-          return '<tr><td>' + esc(pName(s[0])) + '</td><td class="r">' + s[1] + '</td><td class="r">' + s[2] + '</td><td class="r">' +
-            (d === 0 ? '<span class="pill ok">0</span>' : '<span class="pill ' + (d < 0 ? 'bad' : 'warn') + '">' + (d > 0 ? '+' : '') + d + '</span>') + '</td></tr>';
-        }).join('') + '</table>';
+    return html + '<div class="btn-row" style="margin-top:14px"><button class="btn" data-a="activity" style="flex:1">🕘 Ablauf</button>' +
+      '<button class="btn' + (st === 'open' ? ' primary' : '') + '" data-a="review" style="flex:1">🔎 Prüfen</button>' +
+      '<button class="btn" data-a="close" style="flex:1">Schließen</button></div>';
+  }
+
+  function rowName(r) { return esc(r.name != null ? r.name : pName(r.pid)); }
+  function goodsHtml(sh, issues) {
+    if (!sh.stock || !sh.stock.length) return sh.acc ? '' : '<h3>Ware</h3><p class="muted">In dieser Schicht wurde das Lager nicht gezählt.</p>';
+    var rows = sh.stock.map(function (s) { return L.stockRow(s, priceOf); });
+    var full = rows.some(function (r) { return r.full; });
+    function sig(n, minus) { return n ? (minus ? '−' + n : (n > 0 ? '+' : '') + n) : '·'; }
+    // Auf dem Handy stehen Soll, Ist und Differenz direkt unter dem Produktnamen.
+    var labels = full ? ['Anfang', 'Ware rein', 'Korrektur', 'Abschr.', 'Verkauft'] : [];
+    labels.push('Soll', 'Gezählt', 'Abweichung', 'fehlt ca.');
+    var html = '<h3>Ware</h3><div class="hscroll"><table class="list stock-report' + (full ? ' goods' : '') + '"><thead><tr><th>Produkt</th>' +
+      labels.map(function (l) { return '<th class="r">' + l + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      rows.map(function (r) {
+        var cells = full ? [r.open + (r.openExpected == null ? '<br><small class="muted">neu</small>' : r.openCounted ? '' : '<br><small class="muted">nicht gezählt</small>'),
+          sig(r.inn), sig(r.corr), sig(r.waste, true), sig(r.sold, true)] : [];
+        cells.push('<b>' + r.expected + '</b>', '<b>' + (r.counted == null ? '–' : r.counted) + '</b>',
+          qtyPill(r.variance), r.value ? eur(r.value) : '·');
+        return '<tr><td>' + rowName(r) + '</td>' + cells.map(function (v, i) {
+          var extra = full && i < 5 ? (v === '·' ? ' no-movement' : ' movement') : '';
+          return '<td class="r' + extra + '" data-label="' + labels[i] + '">' + v + '</td>';
+        }).join('') + '</tr>';
+      }).join('') + '</tbody></table></div>';
+    if (full) html += '<p class="muted sub">Soll = Anfang + Ware rein + Korrekturen − Abschreibungen − verkauft (ohne stornierte Verkäufe).</p>';
+    if (issues.missing) html += '<p>Es fehlen zusammen <b>' + issues.missing + ' Stück</b>, ungefähr <b>' + eur(issues.value) + '</b> zum Verkaufspreis dieser Schicht. Geld und Ware werden getrennt gerechnet.</p>';
+    if (issues.openGoods.length) {
+      html += '<h3>Schon am Anfang anders</h3><p class="muted sub">Diese Unterschiede waren schon da, bevor die Schicht verkauft hat. Sie zählen nicht zur Abweichung oben.</p>' +
+        table(['Produkt', 'laut App', 'gezählt', 'Unterschied'], issues.openGoods.map(function (r) { return [rowName(r), r.openExpected, r.open, qtyPill(r.openDiff)]; }));
     }
-    infoBox('Schicht vom ' + fmtDate(sh.start), html);
+    return html;
+  }
+
+  // ---------- Prüfung durch Herrn Putz (mit frischer PIN). Die ursprünglichen Zahlen bleiben immer stehen.
+  function reviewsHtml(sh) {
+    if (!sh.rev || !sh.rev.length) return '';
+    var names = {};
+    (sh.stock || []).forEach(function (s) { names[s[0]] = L.stockRow(s, priceOf); });
+    return '<h3>🔎 Prüfungen von Herrn Putz</h3>' + sh.rev.map(function (r) {
+      var again = [];
+      if (r.cash != null) again.push('Kasse nachgezählt: <b>' + eur(r.cash) + '</b> (Soll ' + eur(sh.expected) + ', in der Schicht gezählt ' + eur(sh.counted) + ')');
+      (r.stock || []).forEach(function (s) {
+        var o = names[s[0]];
+        again.push((o ? rowName(o) : esc(pName(s[0]))) + ' nachgezählt: <b>' + s[1] + '</b>' + (o ? ' (Soll ' + o.expected + ', in der Schicht gezählt ' + (o.counted == null ? '–' : o.counted) + ')' : ''));
+      });
+      return '<div class="rev">' + (r.res === 'done' ? '<span class="pill ok">geklärt</span>' : '<span class="pill warn">bleibt offen</span>') + ' <small class="muted">' + fmtDT(r.t) + '</small>' +
+        (r.note ? '<p>' + esc(r.note) + '</p>' : '') + again.map(function (a) { return '<p class="sub">' + a + '</p>'; }).join('') + '</div>';
+    }).join('');
+  }
+  function reviewEditor(id) {
+    var d = { note: '', cash: null, stock: {}, res: null, all: false };
+    openModal({
+      wide: true, data: d,
+      render: function () {
+        var sh = shiftById(id), rows = (sh.stock || []).map(function (s) { return L.stockRow(s, priceOf); }), fixed = {};
+        (sh.fix || []).forEach(function (f) { fixed[f[0]] = true; });
+        (sh.countedVoids || []).forEach(function (v) { fixed[v[0]] = true; });
+        var show = rows.filter(function (r) { return d.all || r.variance !== 0 || r.openDiff || fixed[r.pid]; });
+        function again(v, a, extra) { return '<button class="numbox' + (v == null ? ' pending' : '') + '" data-a="' + a + '"' + (extra || '') + '>' + (v == null ? 'nachzählen' : a === 'cash' ? eur(v) : v + ' Stück') + '</button>'; }
+        return '<h2>🔎 Schicht prüfen</h2><p class="muted" style="margin-top:-6px">' + fmtDT(sh.start) + '. Die Zahlen der Schicht bleiben stehen, deine Prüfung kommt dazu. Der heutige Lagerbestand ändert sich dadurch nicht (dafür: Lager → Korrigieren).</p>' +
+          '<table class="list recount"><thead><tr><th></th><th class="r">Soll</th><th class="r">Gezählt</th><th class="r">Nachzählung (freiwillig)</th></tr></thead><tbody>' +
+          '<tr><td><b>Kasse</b></td><td class="r" data-label="Soll">' + eur(sh.expected) + '</td><td class="r" data-label="Gezählt">' + eur(sh.counted) + '</td><td class="r">' + again(d.cash, 'cash') + '</td></tr>' +
+          show.map(function (r) {
+            return '<tr><td>' + rowName(r) + '</td><td class="r" data-label="Soll">' + r.expected + '</td><td class="r" data-label="Gezählt">' + (r.counted == null ? '–' : r.counted) + '</td><td class="r">' + again(d.stock[r.pid], 'item', ' data-id="' + r.pid + '"') + '</td></tr>';
+          }).join('') + '</tbody></table>' +
+          (rows.length > show.length ? '<button class="linkbtn" data-a="all">Alle Produkte zeigen</button>' : '') +
+          '<div class="field" style="margin-top:12px"><label>Notiz: Was war los?</label><textarea class="copy-box note-box" data-bind="note" placeholder="z. B. 5 Duplo lagen noch im Lager">' + esc(d.note) + '</textarea></div>' +
+          '<div class="btn-row two"><button class="btn' + (d.res === 'done' ? ' ok' : '') + '" data-a="res" data-v="done">✔ Geklärt</button><button class="btn' + (d.res === 'open' ? ' primary' : '') + '" data-a="res" data-v="open">⏳ Bleibt offen</button></div>' +
+          '<div class="btn-row" style="margin-top:14px"><button class="btn" data-a="cancel" style="flex:1">Abbrechen</button><button class="btn primary" data-a="save" style="flex:2">Prüfung speichern</button></div>';
+      },
+      on: {
+        cash: function () { numpad({ title: 'Kasse nachgezählt', money: true, required: true, value: d.cash, onOk: function (v) { d.cash = v; renderModal(); } }); },
+        item: function (el) {
+          var pid = el.getAttribute('data-id');
+          numpad({ title: 'Wie viele waren es wirklich?', required: true, value: d.stock[pid], onOk: function (v) { d.stock[pid] = v; renderModal(); } });
+        },
+        all: function () { d.all = true; renderModal(); },
+        res: function (el) { d.res = el.getAttribute('data-v'); renderModal(); },
+        cancel: function () { closeModal(); },
+        save: function () {
+          var note = String(d.note || '').trim(), stock = Object.keys(d.stock).map(function (k) { return [k, d.stock[k]]; });
+          if (!d.res) { toast('Bitte „Geklärt“ oder „Bleibt offen“ antippen', 'bad'); return; }
+          if (!note && d.cash == null && !stock.length) { toast('Bitte kurz notieren, was war, oder nachzählen', 'bad'); return; }
+          var r = { t: Date.now(), res: d.res, note: note };
+          if (d.cash != null) r.cash = d.cash;
+          if (stock.length) r.stock = stock;
+          if (!commit(function () { var sh = shiftById(id); sh.rev = (sh.rev || []).concat([r]); })) return;
+          closeModal(); render(); toast('Prüfung gespeichert', 'ok');
+        }
+      }
+    });
+  }
+
+  // ---------- Ablauf einer Schicht
+  function itemsText(items, nm) { return (items || []).map(function (it) { return it[1] + '× ' + esc((nm || pName)(it[0])); }).join(', '); }
+  var MOVE_TEXT = { 'in': 'Ware rein', fix: 'Bestand korrigiert', waste: 'Abgeschrieben', open: 'Zählung am Anfang', back: 'Bestand nach Storno', prod: 'Produkt' };
+  function eventText(e, nm) {
+    if (e.k === 'join') return 'hat sich für die Schicht angemeldet';
+    if (e.k === 'start') return '▶ Schicht gestartet, Kasse gezählt: ' + eur(e.amt);
+    if (e.k === 'in') return 'übernimmt die Kasse' + (e.take ? ' und den offenen Warenkorb (' + eur(e.take[0]) + ')' : '');
+    if (e.k === 'out') return { l: '🔒 Kasse gesperrt', r: 'App neu geladen – Anmeldung beendet', x: 'gibt die Kasse ab', d: 'Profil ausgeschaltet – Anmeldung beendet' }[e.why] || 'Anmeldung beendet';
+    if (e.k === 'sale') return '🛒 ' + itemsText(e.items, nm) + ' = <b>' + eur(e.amt) + '</b>';
+    if (e.k === 'void') return '↩ Verkauf storniert: ' + itemsText(e.items, nm) + ' (' + eur(e.amt) + ')';
+    if (e.k === 'cancel') return ({ clear: 'Warenkorb' + (e.owner ? ' von <b>' + esc(e.owner) + '</b>' : '') + (e.swap ? ' beim Wechsel' : '') + ' geleert', remove: 'Aus dem Warenkorb genommen', reload: 'App mitten im Verkauf neu geladen' }[e.type] || 'Abbruch') +
+      ': ' + (e.items ? itemsText(e.items, nm) : e.n + ' Stück') + ' (' + eur(e.amt) + ')';
+    if (e.k === 'cash') return (e.amt < 0 ? 'Geld entnommen: ' : 'Geld eingelegt: ') + eur(Math.abs(e.amt));
+    if (e.k === 'check') return '🔎 Spontan-Kontrolle der Kasse ' + diffPill(e.amt);
+    if (e.k === 'end') return '⏹ Schicht beendet, Kasse gezählt: ' + eur(e.amt);
+    if (e.k === 'review') return '🔎 Geprüft: ' + (e.res === 'done' ? 'geklärt' : 'bleibt offen') + (e.note ? ' – ' + esc(e.note) : '');
+    if (e.type === 'price') return 'Preis ' + esc(nm(e.pid)) + ': ' + eur(e.from) + ' → ' + eur(e.to);
+    return (MOVE_TEXT[e.type] || 'Änderung') + ': ' + esc(nm(e.pid)) + (e.qty ? ' ' + (e.qty > 0 ? '+' : '') + e.qty : '') + (e.note && e.type !== 'open' ? ' <small class="muted">' + esc(e.note) + '</small>' : '');
+  }
+  function activityBox(id) {
+    var sh = shiftById(id), all = L.activity(sh, state), shown = 40, sales = true, names = {};
+    (sh.stock || []).forEach(function (s) { if (s[3] != null) names[s[0]] = s[3]; }); // Produktnamen von damals
+    function nm(pid) { return names[pid] || pName(pid); }
+    openModal({
+      wide: true,
+      render: function () {
+        var list = sales ? all : all.filter(function (e) { return e.k !== 'sale'; });
+        return '<h2>🕘 Ablauf der Schicht</h2><p class="muted" style="margin-top:-6px">' + fmtDT(sh.start) + '. Der Name zeigt, wer angemeldet war – nicht, wer etwas falsch gemacht hat.</p>' +
+          '<button class="btn small" data-a="sales">' + (sales ? 'Verkäufe ausblenden' : 'Verkäufe einblenden') + '</button><div class="events">' +
+          list.slice(0, shown).map(function (e) {
+            return '<div class="ev"><span class="et">' + (dayKey(e.t) === dayKey(sh.start) ? fmtTime(e.t) : fmtDT(e.t)) + '</span><span class="ew">' + (e.who ? esc(e.who) : '<span class="muted">nicht erfasst</span>') + '</span><span class="ex">' + eventText(e, nm) + '</span></div>';
+          }).join('') + '</div>' +
+          (list.length > shown ? '<button class="btn block" data-a="more">Mehr zeigen (noch ' + (list.length - shown) + ')</button>' : '') +
+          '<button class="btn primary block" style="margin-top:12px" data-a="close">Schließen</button>';
+      },
+      on: {
+        more: function () { shown += 40; renderModal(); },
+        sales: function () { sales = !sales; shown = 40; renderModal(); },
+        close: function () { closeModal(); }
+      }
+    });
+  }
+
+  // ---------- Team (Verkäufer-Anmeldung)
+  function adminTeam() {
+    var t = state.team, ready = readyTeam(), can = !!state.adminCred && ready.length > 0;
+    function step(done, text, a, label) {
+      return '<div class="setup-item' + (done ? ' done' : '') + '"><span class="chk">' + (done ? '✅' : '⬜') + '</span><span class="t">' + text + '</span>' + (done ? '' : '<button class="btn small" data-a="' + a + '">' + label + '</button>') + '</div>';
+    }
+    var html = '<div class="card"><div class="chart-head"><h2>👥 Anmeldung mit PIN</h2><span class="pill ' + (t.on ? 'ok' : '') + '">' + (t.on ? 'eingeschaltet' : 'aus') + '</span></div>';
+    if (!AUTH.available()) html += '<p class="note-warn">' + NO_CRYPTO + '</p>';
+    if (t.on) {
+      html += '<p class="muted sub">Jeder meldet sich für eine Schicht mit der eigenen PIN an. Am Anfang und am Ende wird gezählt, ohne dass die Zahlen aus der App zu sehen sind.</p>' +
+        (state.shift && !state.shift.acc ? '<p class="note">Die offene Schicht läuft noch wie bisher zu Ende. Ab der nächsten gilt die Anmeldung.</p>' : '') +
+        '<div class="field"><label>Ware auch beim Schichtstart zählen</label><button class="btn ' + (state.settings.openCount ? 'ok' : '') + '" data-a="toggle" data-k="openCount">' +
+        (state.settings.openCount ? '✔ Ja (empfohlen)' : 'Nein – alte Fehler landen dann in der neuen Schicht') + '</button></div>' +
+        '<button class="btn small" data-a="team-off">Anmeldung ausschalten</button>';
+    } else {
+      html += '<p class="muted sub">So sieht man später, wer wann an der Kasse war, und ob Ware und Geld zur Schicht passen. In 3 Schritten:</p>' +
+        step(!!state.adminCred, 'Eigene Admin-PIN (nicht 1234)', 'pin', 'Festlegen') + step(ready.length > 0, 'Verkäufer anlegen – jeder mit eigener PIN', 'team-add', 'Anlegen') +
+        '<button class="btn primary big block" style="margin-top:14px" data-a="team-on"' + (can ? '' : ' disabled') + '>Anmeldung einschalten</button>';
+    }
+    html += '</div><div class="card"><div class="chart-head"><h2>Verkäufer</h2><button class="btn primary small" data-a="team-add">＋ Anlegen</button></div>' +
+      '<p class="muted sub">Spitzname oder Vorname reicht. Wer aufhört, wird ausgeschaltet – alte Berichte behalten den Namen von damals.</p>' +
+      (t.list.length ? '<table class="list">' + t.list.map(function (p) {
+        var wait = L.pinStatus(t.sec[p.id], Date.now()).locked;
+        return '<tr><td><b>' + esc(p.name) + '</b><br>' + (!p.active ? '<span class="pill">ausgeschaltet</span>' : !p.cred ? '<span class="pill warn">braucht neue PIN</span>' : wait ? '<span class="pill warn">kurz gesperrt</span>' : '<span class="pill ok">aktiv</span>') + '</td>' +
+          '<td class="r team-btns"><button class="btn small" data-a="team-rename" data-id="' + p.id + '">Name</button> <button class="btn small" data-a="team-pin" data-id="' + p.id + '">Neue PIN</button> ' +
+          '<button class="btn small" data-a="team-active" data-id="' + p.id + '">' + (p.active ? 'Ausschalten' : 'Einschalten') + '</button></td></tr>';
+      }).join('') + '</table>' : '<p class="muted">Noch niemand angelegt.</p>') + '</div>' +
+      '<div class="card"><h2>Gut zu wissen</h2><ul class="steps">' +
+      '<li>Eine Anmeldung zeigt nur, <b>wer angemeldet war</b>. Fehlende Ware oder fehlendes Geld gehört immer zur ganzen Schicht.</li>' +
+      '<li>PINs werden nie lesbar gespeichert, nur als Prüfwert. Vergessen? „Neue PIN“ vergeben.</li>' +
+      '<li>Alles bleibt auf diesem Gerät. Das schützt vor schnellem Schummeln, aber nicht vor jemandem, der das entsperrte iPad und viel Zeit hat. Deshalb: iPad mit Code sperren und wegschließen.</li>' +
+      '<li>Backups enthalten Namen und Schicht-Berichte, aber <b>keine PINs</b>. Auf einem neuen Gerät bekommt jeder eine neue PIN.</li></ul></div>';
+    return html;
+  }
+  function nameBox(title, value, check, onOk, max) {
+    var d = { name: value };
+    function ok() {
+      var name = String(d.name || '').replace(/\s+/g, ' ').trim(), err = !name ? 'Bitte etwas eintippen' : check(name);
+      if (err) { toast(err, 'bad'); return; }
+      closeModal(); onOk(name);
+    }
+    openModal({
+      data: d, submit: ok, focus: 'input',
+      render: function () {
+        return '<h2>' + esc(title) + '</h2><div class="field"><input type="text" data-bind="name" maxlength="' + (max || 20) + '" autocomplete="off" value="' + esc(d.name) + '"></div>' +
+          '<div class="btn-row"><button class="btn" data-a="cancel" style="flex:1">Abbrechen</button><button class="btn primary" data-a="ok" style="flex:1">OK</button></div>';
+      },
+      on: { ok: ok, cancel: function () { closeModal(); } }
+    });
+  }
+  function nameTaken(id) {
+    return function (name) {
+      return state.team.list.some(function (p) { return p.id !== id && p.name.toLowerCase() === name.toLowerCase(); }) ? 'Den Namen gibt es schon – bitte etwas dazuschreiben' : '';
+    };
+  }
+  function teamPin(name, cb) { askNewPin({ title: 'PIN für ' + name, hint: name + ' tippt selbst: 4 bis 8 Ziffern, die sonst niemand kennt.' }, cb); }
+  function teamLog(note) { adminMove({ type: 'team', note: note }); }
+  function addProfile() {
+    nameBox('Neuer Verkäufer', '', nameTaken(null), function (name) {
+      teamPin(name, function (cred) {
+        if (!commit(function () { state.team.list.push({ id: uid(), name: name, active: true, cred: cred }); teamLog('Verkäufer angelegt: ' + name); })) return;
+        render(); toast(name + ' angelegt', 'ok');
+      });
+    });
+  }
+  function setProfileActive(id, on) {
+    var ok = commit(function () {
+      var p = profile(id), cur = accShift() && !locked() ? state.shift.ses[ui.op] : null;
+      p.active = on;
+      if (!on && cur && cur.p === id) endSession('d');
+      teamLog((on ? 'Verkäufer eingeschaltet: ' : 'Verkäufer ausgeschaltet: ') + p.name);
+    });
+    if (!ok) return;
+    if (accShift() && !openSession()) ui.op = null; // war gerade an der Kasse → abgemeldet
+    render();
   }
 
   // ---------- Produkte
@@ -943,32 +1585,44 @@
         active: function () { d.active = !d.active; renderModal(); },
         cancel: function () { closeModal(); },
         delete: function () {
+          if (accShift()) { toast('Während einer Schicht bitte nur ausblenden – sonst fehlt das Produkt beim Zählen', 'bad'); return; }
           confirmBox('Produkt löschen?', '„' + esc(p.name) + '“ wird gelöscht. Alte Verkäufe bleiben in den Berichten erhalten.', 'Löschen', function () {
-            var used = state.sales.some(function (s) { return s.i.some(function (it) { return it[0] === p.id; }); });
-            if (used) { p.deleted = true; p.active = false; }
-            else state.products = state.products.filter(function (x) { return x.id !== p.id; });
-            setImg(p.id, null);
-            save(); closeModal(); render(); toast('Gelöscht');
+            var ok = commit(function () {
+              var q = product(id), used = state.sales.some(function (s) { return s.i.some(function (it) { return it[0] === id; }); });
+              if (used) { q.deleted = true; q.active = false; }
+              else state.products = state.products.filter(function (x) { return x.id !== id; });
+              adminMove({ type: 'prod', pid: id, note: 'gelöscht: ' + q.name });
+            });
+            if (!ok) return;
+            setImg(id, null);
+            closeModal(); render(); toast('Gelöscht');
           }, true);
         },
         save: function () {
           var name = String(d.name || '').trim();
           if (!name) { toast('Bitte einen Namen eingeben', 'bad'); return; }
           if (d.price <= 0) { toast('Bitte einen Preis eingeben', 'bad'); return; }
-          var target = p;
-          if (!target) {
-            target = { id: uid(), name: name, price: d.price, stock: d.stock, active: d.active, color: d.color, cost: d.cost, pack: d.pack };
-            state.products.push(target);
-            if (d.stock) logMove({ type: 'in', pid: target.id, qty: d.stock, note: 'Neues Produkt' });
-          } else {
-            if (target.price !== d.price) logMove({ type: 'price', pid: target.id, from: target.price, to: d.price });
-            target.name = name; target.price = d.price; target.active = d.active; target.color = d.color;
-            target.cost = d.cost; target.pack = d.pack;
-          }
-          if (!d.img) { target.pic = null; setImg(target.id, null); }
-          else if (d.img === target.pic) setImg(target.id, null);
-          else if (d.img !== getImg(target.id)) setImg(target.id, d.img);
-          save(); closeModal(); render(); toast('Gespeichert', 'ok');
+          var target, imgOk = true;
+          var ok = commit(function () {
+            target = id ? product(id) : null;
+            if (!target) {
+              target = { id: uid(), name: name, price: d.price, stock: d.stock, active: d.active, color: d.color, cost: d.cost, pack: d.pack };
+              state.products.push(target);
+              if (d.stock) adminMove({ type: 'in', pid: target.id, qty: d.stock, note: 'Neues Produkt' });
+              else adminMove({ type: 'prod', pid: target.id, note: 'neu' });
+            } else {
+              if (target.price !== d.price) adminMove({ type: 'price', pid: id, from: target.price, to: d.price });
+              if (target.active !== d.active) adminMove({ type: 'prod', pid: id, note: d.active ? 'wieder im Verkauf' : 'ausgeblendet' });
+              target.name = name; target.price = d.price; target.active = d.active; target.color = d.color;
+              target.cost = d.cost; target.pack = d.pack;
+            }
+            if (!d.img) target.pic = null;
+          });
+          if (!ok) return;
+          if (!d.img || d.img === target.pic) setImg(target.id, null);
+          else if (d.img !== getImg(target.id)) imgOk = setImg(target.id, d.img);
+          closeModal(); render();
+          if (imgOk) toast('Gespeichert', 'ok'); else toast('Gespeichert, aber ohne das neue Foto', 'bad');
         }
       }
     };
@@ -994,8 +1648,8 @@
       on: {
         pick: function (el) {
           var c = CATALOG[+el.getAttribute('data-i')];
-          state.products.push(fromCatalog(c));
-          save(); render(); renderModal(); toast(c.name + ' hinzugefügt', 'ok');
+          if (!commit(function () { var p = fromCatalog(c); state.products.push(p); adminMove({ type: 'prod', pid: p.id, note: 'neu aus dem Katalog' }); })) return;
+          render(); renderModal(); toast(c.name + ' hinzugefügt', 'ok');
         },
         close: function () { closeModal(); }
       }
@@ -1130,15 +1784,16 @@
   function adminStock() {
     var prods = listed();
     var moves = state.moves.slice(-40).reverse();
-    var typeLabel = { 'in': 'Ware rein', fix: 'Korrektur', count: 'Inventur', price: 'Preis', cash: 'Kasse', check: 'Kontrolle' };
+    var typeLabel = { 'in': 'Ware rein', fix: 'Korrektur', count: 'Inventur', open: 'Zählung', waste: 'Abschreibung', back: 'Storno', prod: 'Produkt', team: 'Team', price: 'Preis', cash: 'Kasse', check: 'Kontrolle' };
     return '<div class="card"><h2>Lagerbestand</h2>' +
-      '<p class="muted" style="margin-top:-6px">„Ware rein“ = neu eingekaufte Ware dazurechnen. „Korrigieren“ = den echten, gezählten Bestand eintragen.</p>' +
+      '<p class="muted" style="margin-top:-6px">„Ware rein“ = neu eingekaufte Ware dazurechnen. „Korrigieren“ = den echten, gezählten Bestand eintragen (während einer Schicht steht das danach unter „Noch zu klären“). „Abschreiben“ = kaputt, abgelaufen oder genehmigt verschenkt.</p>' +
       '<table class="list"><tr><th></th><th>Produkt</th><th class="r">Bestand</th><th></th></tr>' +
       prods.map(function (p) {
         return '<tr><td><div class="thumb">' + picHtml(p) + '</div></td><td><b>' + esc(p.name) + '</b>' + (p.active ? '' : ' <span class="pill">ausgeblendet</span>') + '</td>' +
           '<td class="r"><b class="' + (p.stock <= 0 ? 'minus' : '') + '">' + p.stock + '</b></td>' +
           '<td class="r" style="white-space:nowrap"><button class="btn small ok" data-a="stock-in" data-id="' + p.id + '">＋ Ware rein</button> ' +
-          '<button class="btn small" data-a="stock-fix" data-id="' + p.id + '">Korrigieren</button></td></tr>';
+          '<button class="btn small" data-a="stock-fix" data-id="' + p.id + '">Korrigieren</button> ' +
+          '<button class="btn small" data-a="stock-waste" data-id="' + p.id + '">Abschreiben</button></td></tr>';
       }).join('') + '</table></div>' +
       '<div class="card"><h2>Letzte Änderungen</h2>' + (moves.length ? '<table class="list">' + moves.map(function (m) {
         var what;
@@ -1146,6 +1801,8 @@
         else if (m.type === 'cash') what = (m.amt < 0 ? 'Geld entnommen ' : 'Geld eingelegt ') + eur(Math.abs(m.amt)) + (m.note ? ' – ' + esc(m.note) : '');
         else if (m.type === 'void') what = 'Verkauf storniert (' + eur(m.amt) + ')';
         else if (m.type === 'check') what = 'Spontan-Kontrolle der Kasse: ' + diffPill(m.amt);
+        else if (m.type === 'team') what = esc(m.note);
+        else if (m.type === 'prod') what = esc(pName(m.pid)) + ' <small class="muted">' + esc(m.note) + '</small>';
         else what = esc(pName(m.pid)) + ': <span class="' + (m.qty < 0 ? 'minus' : 'plus') + '">' + (m.qty > 0 ? '+' : '') + m.qty + '</span>' + (m.note ? ' <small class="muted">' + esc(m.note) + '</small>' : '');
         return '<tr><td style="white-space:nowrap"><small>' + fmtDT(m.t) + '</small></td><td>' + (typeLabel[m.type] || (m.type === 'void' ? 'Storno' : m.type)) + '</td><td>' + what + '</td></tr>';
       }).join('') + '</table>' : '<p class="muted">Noch nichts.</p>') + '</div>';
@@ -1153,30 +1810,85 @@
 
   // ---------- Verkäufe
   function adminSales() {
-    var list = state.sales.slice(-150).reverse();
+    var list = state.sales.slice(-150).reverse(), shs = {};
+    state.shifts.concat(state.shift || []).forEach(function (sh) { if (sh.ses) shs[sh.id] = sh.ses; });
+    function seller(s) { var e = s.o != null && shs[s.s] ? shs[s.s][s.o] : null; return e ? '<br><small class="muted">👤 ' + esc(e.n) + '</small>' : ''; }
     return '<div class="card"><h2>Verkäufe (die letzten 150)</h2>' +
       '<p class="muted" style="margin-top:-6px">Falsch gebuchte Verkäufe kann nur Herr Putz stornieren. Die Ware wird dann wieder ins Lager gebucht.</p>' +
       (list.length ? '<table class="list"><tr><th>Zeit</th><th>Artikel</th><th class="r">Summe</th><th class="r">Gegeben</th><th></th></tr>' +
         list.map(function (s) {
-          return '<tr' + (s.voided ? ' style="opacity:.45;text-decoration:line-through"' : '') + '><td style="white-space:nowrap"><small>' + fmtDT(s.t) + '</small></td><td>' +
-            s.i.map(function (it) { return it[1] + '× ' + esc(pName(it[0])); }).join(', ') + '</td>' +
+          return '<tr' + (s.voided ? ' style="opacity:.45;text-decoration:line-through"' : '') + '><td style="white-space:nowrap"><small>' + fmtDT(s.t) + '</small>' + seller(s) + '</td><td>' + itemsText(s.i) + '</td>' +
             '<td class="r"><b>' + eur(s.tot) + '</b></td><td class="r">' + eur(s.giv) + '</td>' +
             '<td class="r">' + (s.voided ? 'storniert' : '<button class="btn small" data-a="void" data-id="' + s.id + '">Storno</button>') + '</td></tr>';
         }).join('') + '</table>' : '<p class="muted">Noch keine Verkäufe.</p>') + '</div>';
   }
 
+  function saleById(id) {
+    for (var i = state.sales.length - 1; i >= 0; i--) if (state.sales[i].id === id) return state.sales[i];
+    return null;
+  }
+  // Wurde das Produkt nach dem Verkauf schon gezählt, stimmt der Bestand bereits – dann darf ein Storno ihn nicht nochmal erhöhen.
+  function countedSince(p, t) { return t < (p.cnt || 0); }
   function voidSale(id) {
-    var s = null;
-    state.sales.forEach(function (x) { if (x.id === id) s = x; });
+    var s = saleById(id);
     if (!s || s.voided) return;
     var closed = !state.shift || state.shift.id !== s.s;
-    confirmBox('Verkauf stornieren?', 'Verkauf vom ' + fmtDT(s.t) + ' über ' + eur(s.tot) + ' wird storniert und die Ware zurück ins Lager gebucht.' +
-      (closed ? '<br><br><b>Hinweis:</b> Diese Schicht ist schon abgeschlossen – ihr Bericht bleibt unverändert.' : ''), 'Stornieren', function () {
-      s.voided = Date.now();
-      s.i.forEach(function (it) { var p = product(it[0]); if (p) p.stock += it[1]; });
-      logMove({ type: 'void', amt: s.tot });
-      save(); render(); toast('Storniert');
+    var back = 0, kept = 0;
+    s.i.forEach(function (it) { var p = product(it[0]); if (p) { if (countedSince(p, s.t)) kept += it[1]; else back += it[1]; } });
+    confirmBox('Verkauf stornieren?', 'Verkauf vom ' + fmtDT(s.t) + ' über ' + eur(s.tot) + ' wird storniert.' +
+      (back ? ' ' + back + ' Stück werden zurück ins Lager gebucht.' : '') +
+      (kept ? ' Bei ' + kept + ' Stück bleibt der Bestand, weil seitdem schon gezählt wurde.' : '') +
+      (closed ? '<br><br><b>Hinweis:</b> Diese Schicht ist schon abgeschlossen – ihr Bericht bleibt unverändert. Gibst du jetzt Geld zurück, trag es unter „Einstellungen → Kasse“ als Entnahme ein.' : ''), 'Stornieren', function () {
+      var ok = commit(function () {
+        var x = saleById(id), own = !!state.shift && state.shift.id === x.s;
+        x.voided = Date.now(); x.vo = 'a';
+        x.i.forEach(function (it) {
+          var p = product(it[0]), counted = p && countedSince(p, x.t);
+          if (!p) return;
+          if (!counted) p.stock += it[1];
+          // Damit die Rechnung der offenen Schicht aufgeht: Storno aus einer alten Schicht = +, nach einer Zählung in dieser Schicht = −
+          if (state.shift && !counted && !own) adminMove({ type: 'back', pid: p.id, qty: it[1], note: 'Storno aus früherer Schicht' });
+          if (own && counted) {
+            adminMove({ type: 'back', pid: p.id, qty: -it[1], note: 'schon mitgezählt', sale: id });
+            // Der automatische Ausgleich kann trotz fehlender Rückgabe aufgehen. Getrennt zur Prüfung vormerken.
+            var list = state.shift.countedVoids || (state.shift.countedVoids = []);
+            list.push([p.id, p.name, it[1]]);
+          }
+        });
+        adminMove({ type: 'void', amt: x.tot, sale: x.id, s: x.s });
+      });
+      if (ok) { render(); toast('Storniert'); }
     }, true);
+  }
+  // ---------- Lager-Änderungen (nur Admin)
+  function addStock(id, v, note) {
+    if (!commit(function () { product(id).stock += v; adminMove({ type: 'in', pid: id, qty: v, note: note }); })) return;
+    render(); toast('+' + v + ' ' + pName(id) + (note ? ' im Lager' : ''), 'ok');
+  }
+  var WASTE = ['Beschädigt', 'Abgelaufen', 'Verschenkt (genehmigt)'];
+  function wasteStock(id) {
+    function book(v, why) {
+      if (!commit(function () { product(id).stock -= v; adminMove({ type: 'waste', pid: id, qty: -v, note: why }); })) return;
+      closeModal(); render(); toast('−' + v + ' ' + pName(id) + ' abgeschrieben', 'ok');
+    }
+    numpad({
+      title: pName(id) + ': Wie viele abschreiben?', required: true,
+      onOk: function (v) {
+        if (!v) return;
+        openModal({
+          render: function () {
+            return '<h2>Warum?</h2><p class="muted" style="margin-top:-6px">' + v + '× ' + esc(pName(id)) + ' – steht mit Grund im Bericht.</p>' +
+              WASTE.map(function (w, i) { return '<button class="btn block" style="margin-bottom:8px" data-a="why" data-i="' + i + '">' + w + '</button>'; }).join('') +
+              '<button class="btn block" style="margin-bottom:8px" data-a="other">Anderer Grund …</button><button class="btn light block" data-a="cancel">Abbrechen</button>';
+          },
+          on: {
+            why: function (el) { book(v, WASTE[+el.getAttribute('data-i')]); },
+            other: function () { nameBox('Grund', '', function () { return ''; }, function (t) { book(v, t); }, 60); },
+            cancel: function () { closeModal(); }
+          }
+        });
+      }
+    });
   }
 
   // ---------- Einstellungen
@@ -1201,8 +1913,9 @@
       '<div class="btn-row"><button class="btn" data-a="cash-out">− Geld entnehmen</button><button class="btn" data-a="cash-in">＋ Geld einlegen</button></div></div>' +
 
       '<div class="card"><h2>Regeln</h2>' +
-      '<div class="field"><label>Lager zählen beim Schichtende</label><button class="btn ' + (st.requireStockCount ? 'ok' : '') + '" data-a="toggle" data-k="requireStockCount">' +
-      (st.requireStockCount ? '✔ Pflicht (empfohlen)' : 'Aus') + '</button></div>' +
+      '<div class="field"><label>Lager zählen beim Schichtende</label>' + (teamOn() ? '<p style="margin:0">✔ Immer an, solange die Anmeldung mit PIN eingeschaltet ist</p></div>' :
+      '<button class="btn ' + (st.requireStockCount ? 'ok' : '') + '" data-a="toggle" data-k="requireStockCount">' +
+      (st.requireStockCount ? '✔ Pflicht (empfohlen)' : 'Aus') + '</button></div>') +
       '<div class="field"><label>Schüler sehen die Kassen-Differenz nach dem Zählen</label><button class="btn ' + (st.showDiffToSellers ? 'ok' : '') + '" data-a="toggle" data-k="showDiffToSellers">' +
       (st.showDiffToSellers ? '✔ Ja' : 'Nein (empfohlen – ehrlicheres Zählen)') + '</button></div>' +
       '<div class="field"><label>„Wenig auf Lager“-Warnung ab</label><button class="numbox" style="max-width:200px" data-a="lowstock">' + st.lowStock + ' Stück</button></div></div>' +
@@ -1216,7 +1929,7 @@
       '<p class="muted">Nach 5 falschen Versuchen ist der Admin-Bereich 5 Minuten gesperrt. Ohne Tippen sperrt er sich nach 2 Minuten von selbst.</p></div>' +
 
       '<div class="card"><h2>💾 Backup</h2>' +
-      '<p class="muted" style="margin-top:-6px">Alle Daten sind nur auf diesem iPad. Mach einmal pro Woche ein Backup und speichere es in „Dateien“ oder schick es dir per Mail. Die PIN ist nicht im Backup.</p>' +
+      '<p class="muted" style="margin-top:-6px">Alle Daten sind nur auf diesem iPad. Mach einmal pro Woche ein Backup und speichere es in „Dateien“ oder schick es dir per Mail. PINs sind nicht im Backup, Namen und Schicht-Berichte schon.</p>' +
       '<p>Letztes Backup: <b>' + (state.lastBackup ? fmtDT(state.lastBackup) : 'noch nie') + '</b></p>' +
       '<div class="btn-row"><button class="btn primary" data-a="export">⬇ Backup speichern</button><button class="btn" data-a="import">⬆ Backup laden</button></div>' +
       '<p class="muted">Speicher belegt: ' + (used / 1024 / 1024).toFixed(2) + ' MB von ca. 5 MB (' + pct + ' %)</p>' +
@@ -1234,7 +1947,7 @@
 
       '<div class="card"><h2>Gefahrenzone</h2><button class="btn bad" data-a="reset">Alles löschen & neu anfangen</button>' +
       '<p class="muted">Vorher wird automatisch eine Sicherheitskopie gespeichert. Sollen die Daten wirklich komplett weg (z. B. am Schuljahresende), danach auch „Alle Kopien löschen“ tippen.</p></div>' +
-      '<p class="muted" style="text-align:center">SnackPilot · Version 3.0</p>';
+      '<p class="muted" style="text-align:center">SnackPilot · Version 3.1</p>';
   }
 
   var FX_OPTS = [['auto', 'Automatisch'], ['full', 'Voll'], ['lite', 'Sparsam'], ['off', 'Aus']];
@@ -1257,45 +1970,26 @@
       onOk: function (v) {
         if (!v) return;
         var amt = sign * v;
-        if (state.shift) {
-          state.shift.cash = state.shift.cash || [];
-          state.shift.cash.push({ t: Date.now(), amt: amt });
-        } else if (state.cashExpected != null) {
-          state.cashExpected += amt;
-        }
-        logMove({ type: 'cash', amt: amt });
-        save(); render(); toast('Eingetragen', 'ok');
+        var ok = commit(function () {
+          if (state.shift) {
+            state.shift.cash = state.shift.cash || [];
+            state.shift.cash.push({ t: Date.now(), amt: amt, o: 'a' });
+          } else if (state.cashExpected != null) {
+            state.cashExpected += amt;
+          }
+          adminMove({ type: 'cash', amt: amt });
+        });
+        if (ok) { render(); toast('Eingetragen', 'ok'); }
       }
     });
   }
 
-  function changePin() {
-    var first = null;
-    function ask(title) {
-      var buf = '';
-      openModal({
-        render: function () {
-          var dots = ''; for (var i = 0; i < buf.length; i++) dots += '●';
-          return '<h2>' + title + '</h2><p class="muted">4 bis 8 Ziffern</p><div class="np-display" style="text-align:center;letter-spacing:8px">' + (dots || '&nbsp;') + '</div>' +
-            '<div class="np">' + ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(function (k) { return '<button data-a="k" data-k="' + k + '">' + k + '</button>'; }).join('') +
-            '<button data-a="cancel">✕</button><button data-a="k" data-k="0">0</button><button data-a="del">⌫</button></div>' +
-            '<button class="btn ok block big" style="margin-top:12px" data-a="ok">OK</button>';
-        },
-        on: {
-          k: function (el) { if (buf.length < 8) { buf += el.getAttribute('data-k'); renderModal(); } },
-          del: function () { buf = buf.slice(0, -1); renderModal(); },
-          cancel: function () { closeModal(); },
-          ok: function () {
-            if (buf.length < 4) { toast('Mindestens 4 Ziffern', 'bad'); return; }
-            closeModal();
-            if (first == null) { first = buf; ask('PIN wiederholen'); }
-            else if (first === buf) { state.pin = buf; save(); render(); toast('PIN geändert', 'ok'); }
-            else toast('PINs sind nicht gleich – nochmal versuchen', 'bad');
-          }
-        }
-      });
-    }
-    ask('Neue PIN');
+  function changePin(after, forced) {
+    askNewPin({ title: 'Neue Admin-PIN', hint: '4 bis 8 Ziffern, am besten 6. Nur für Herrn Putz.', forced: forced }, function (cred) {
+      if (!commit(function () { state.adminCred = cred; delete state.pin; teamLog('Admin-PIN geändert'); })) return;
+      render(); toast('PIN geändert', 'ok');
+      if (after) after();
+    });
   }
 
   function allImages() {
@@ -1303,10 +1997,14 @@
     state.products.forEach(function (p) { var i = getImg(p.id); if (i) imgs[p.id] = i; });
     return imgs;
   }
-  function markBackup() { state.lastBackup = Date.now(); save(); render(); toast('💾 Backup gespeichert', 'ok'); }
+  function markBackup() {
+    if (!commit(function () { state.lastBackup = Date.now(); }, 'Die Backup-Datei ist fertig, aber das Datum konnte nicht gespeichert werden.')) return;
+    render(); toast('💾 Backup gespeichert', 'ok');
+  }
   function exportBackup() {
     var data = JSON.parse(JSON.stringify(state));
-    delete data.pin; delete data.sec; // PIN gehört nicht in die Datei
+    delete data.pin; delete data.adminCred; delete data.sec; // PINs gehören nicht in die Datei, auch nicht als Prüfwert
+    data.team = { on: data.team.on, sec: {}, list: data.team.list.map(function (p) { return { id: p.id, name: p.name, active: p.active }; }) };
     var json = JSON.stringify({ app: 'schulkiosk', exported: Date.now(), data: data, images: allImages() });
     var name = 'kiosk-backup-' + dayKey(Date.now()) + '.json';
     try {
@@ -1330,6 +2028,39 @@
     }
   }
 
+  // Geladene Daten: PINs, Sperren und Anmelde-Pflicht dieses Geräts bleiben. Profile werden zusammengeführt.
+  function keepAuth(next) {
+    var cur = state, ids = {}, own = {};
+    if (!pinIsDefault() || !(next.adminCred || (next.pin && next.pin !== START_PIN))) {
+      delete next.pin; delete next.adminCred;
+      if (cur.adminCred) next.adminCred = cur.adminCred; else next.pin = cur.pin;
+    }
+    next.sec = cur.sec;
+    var team = next.team || { on: false, list: [], sec: {} };
+    cur.team.list.forEach(function (p) { own[p.id] = p; });
+    var list = team.list.map(function (p) {
+      ids[p.id] = true;
+      return own[p.id] || { id: p.id, name: p.name, active: p.active, cred: p.cred || null };
+    });
+    next.team = { on: !!(team.on || cur.team.on), list: list.concat(cur.team.list.filter(function (p) { return !ids[p.id]; })), sec: cur.team.sec };
+    return next;
+  }
+  // Alle Daten austauschen. Erst wenn der neue Stand sicher gespeichert ist, verschwinden die alten Fotos.
+  function replaceState(next, images) {
+    if (!commit(function () { state = next; normalize(); })) return false;
+    var keys = [];
+    for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf('kiosk-') === 0 && k !== DATA_KEY) keys.push(k); }
+    keys.forEach(function (x) { localStorage.removeItem(x); });
+    imgCache = {};
+    for (var id in (images || {})) setImg(id, images[id]);
+    ui.cart = {}; ui.cartOrder = []; ui.op = null; ui.cartOp = null; ui.flow = null;
+    return true;
+  }
+  function afterLoad(msg) {
+    render(); toast(msg, 'ok');
+    if (state.team.on && pinIsDefault()) changePin(null, true);
+  }
+
   function importBackup(file) {
     var r = new FileReader();
     r.onload = function () {
@@ -1339,30 +2070,18 @@
       confirmBox('Backup laden?', 'Backup vom ' + fmtDT(obj.exported) + ' laden? <b>Alle aktuellen Daten auf diesem iPad werden ersetzt.</b> ' +
         '(Vorher wird automatisch eine Sicherheitskopie gespeichert.)', 'Laden', function () {
         snapshot('import', 'Vor „Backup laden“', function () {
-          var pin = state.pin, sec = state.sec; // PIN dieses iPads behalten
-          clearAllStorage();
-          state = obj.data;
-          state.pin = pin; state.sec = sec;
-          normalize();
-          for (var id in (obj.images || {})) setImg(id, obj.images[id]);
-          save(); ui.cart = {}; ui.cartOrder = []; render(); toast('Backup geladen', 'ok');
+          if (replaceState(keepAuth(obj.data), obj.images)) afterLoad('Backup geladen');
         });
       }, true);
     };
     r.readAsText(file);
   }
-  function clearAllStorage() {
-    var keys = [];
-    for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf('kiosk-') === 0) keys.push(k); }
-    keys.forEach(function (k) { localStorage.removeItem(k); });
-    imgCache = {};
-  }
-
   // ------------------------------------------------------------------ Erste Schritte (Checkliste für Herrn Putz)
   function setupItems() {
     var prods = listed().filter(function (p) { return p.active; });
     return [
-      { done: state.pin !== '1234', text: 'Eigene Admin-PIN festlegen', a: 'pin' },
+      { done: !pinIsDefault(), text: 'Eigene Admin-PIN festlegen', a: 'pin' },
+      { done: state.team.on, text: 'Verkäufer anlegen und Anmeldung mit PIN einschalten', a: 'tab', tab: 'team' },
       { done: !!state.setup.breaksOk, text: 'Pausenzeiten prüfen (für die Statistik)', a: 'breaks' },
       { done: listed().some(function (p) { return p.stock > 0; }), text: 'Lagerbestand eintragen („Ware rein“)', a: 'tab', tab: 'stock' },
       { done: prods.length > 0 && prods.every(function (p) { return p.cost != null; }), text: 'Einkaufspreise eintragen (für Gewinn & Einkaufsliste)', a: 'tab', tab: 'products' },
@@ -1467,11 +2186,11 @@
       stat('Ø pro Verkauf', eur(st.avg), '') +
       stat('Gewinn', st.costedRevenue ? eur(st.profit) : '–',
         st.costedRevenue ? (st.profitKnown ? 'Marge ' + margin + ' %' : 'nur Produkte mit Einkaufspreis') : 'Einkaufspreise fehlen') +
-      stat('Verlust (Geld + Ware)', eur(loss), plural(shifts.length, 'Schicht', 'Schichten'), loss > 0 ? 'minus' : '') +
+      stat('Fehlbetrag (Geld + Ware)', eur(loss), plural(shifts.length, 'Schicht', 'Schichten'), loss > 0 ? 'minus' : '') +
       '</div>';
     if (!st.count) html += '<div class="card"><p class="muted">Keine Verkäufe in diesem Zeitraum.</p></div>';
     else html += chartDays(st) + chartWeekday(st) + chartBreaks(st) + chartTop(st);
-    return html + chartTheft(from);
+    return html + chartDiffs(from) + repeatCard(shifts);
   }
 
   function chartDays(st) {
@@ -1547,16 +2266,16 @@
       })));
   }
 
-  function chartTheft(from) {
-    var tr = L.theftTrend(state.shifts, priceOf);
+  function chartDiffs(from) {
+    var tr = L.diffTrend(state.shifts, priceOf);
     var head;
     if (!state.shifts.length) head = '<p class="muted">Noch keine abgeschlossenen Schichten.</p>';
     else if (!tr.enough) head = '<p class="muted">Für einen Trend braucht es mindestens 6 Schichten (bisher ' + state.shifts.length + ').</p>';
     else {
       var same = tr.recent === tr.early, better = tr.recent < tr.early;
-      head = '<div class="trend"><div>Verlust pro Schicht: früher Ø <b>' + eur(tr.early) + '</b> → jetzt Ø <b>' + eur(tr.recent) + '</b></div>' +
-        '<span class="pill ' + (same ? '' : better ? 'ok' : 'bad') + '">' + (same ? '= gleich' : better ? '↓ weniger Verlust' : '↑ mehr Verlust') + '</span></div>' +
-        '<p class="muted sub">„früher“ = erstes Drittel aller Schichten, „jetzt“ = letztes Drittel. Verlust = fehlendes Geld + fehlende Ware.</p>';
+      head = '<div class="trend"><div>Fehlbetrag pro Schicht: früher Ø <b>' + eur(tr.early) + '</b> → jetzt Ø <b>' + eur(tr.recent) + '</b></div>' +
+        '<span class="pill ' + (same ? '' : better ? 'ok' : 'bad') + '">' + (same ? '= gleich' : better ? '↓ weniger als früher' : '↑ mehr als früher') + '</span></div>' +
+        '<p class="muted sub">„früher“ = erstes Drittel aller Schichten, „jetzt“ = letztes Drittel. Fehlbetrag = fehlendes Geld + fehlende Ware (zum Verkaufspreis). Das ist ein Hinweis zum Nachsehen, kein Beweis: Auch Verzählen gehört dazu.</p>';
     }
     var cn = 0, csum = 0;
     state.cancels.forEach(function (c) { if (c.t >= from) { cn++; csum += c.amt; } });
@@ -1564,13 +2283,52 @@
     var any = tr.weeks.some(function (w) { return w.loss > 0; });
     var data = tr.weeks.map(function (w) {
       return { label: shortDay(w.key), value: w.loss,
-        tip: 'Woche ab ' + fmtDay(w.key) + ': Verlust ' + eur(w.loss) + ' (Geld fehlt ' + eur(w.cashLoss) + ', Ware fehlt ' + w.items + ' Stk = ' + eur(w.goods) + ') · ' + plural(w.shifts, 'Schicht', 'Schichten') };
+        tip: 'Woche ab ' + fmtDay(w.key) + ': Fehlbetrag ' + eur(w.loss) + ' (Geld fehlt ' + eur(w.cashLoss) + ', Ware fehlt ' + w.items + ' Stk = ' + eur(w.goods) + ') · ' + plural(w.shifts, 'Schicht', 'Schichten') };
     });
     var chart = !tr.weeks.length ? '' : any ? colChart(data, true) : '<p class="big-ok">✅ In keiner Woche hat etwas gefehlt.</p>';
-    return chartCard('theft', '🕵️ Klau-Trend', 'Verlust pro Woche, alle Schichten (unabhängig vom Zeitraum oben)', head, chart,
-      table(['Woche ab', 'Schichten', 'Kasse', 'Ware fehlt', 'Verlust'], tr.weeks.map(function (w) {
-        return [fmtDay(w.key), w.shifts, signedEur(w.cash), w.items + ' Stk (' + eur(w.goods) + ')', eur(w.loss)];
+    return chartCard('diffs', '📉 Abweichungen pro Woche', 'Fehlbetrag pro Woche, alle Schichten (unabhängig vom Zeitraum oben)', head, chart,
+      table(['Woche ab', 'Schichten', 'Kasse', 'Ware fehlt', 'Fehlbetrag', ''], tr.weeks.map(function (w) {
+        return [fmtDay(w.key), w.shifts, signedEur(w.cash), w.items + ' Stk (' + eur(w.goods) + ')', eur(w.loss), '<button class="btn small" data-a="diff-week" data-k="' + w.key + '">Schichten</button>'];
       })), 'Tippe auf eine Säule für Details.');
+  }
+
+  // Produkte, bei denen es öfter nicht passt (im gewählten Zeitraum)
+  function repeatCard(shifts) {
+    var list = L.repeatDiffs(shifts, priceOf);
+    return '<div class="card" data-card="repeat"><h2>🔁 Wiederholte Abweichungen</h2><p class="muted sub">Produkte, die im gewählten Zeitraum in mindestens 2 Schichten nicht gepasst haben. Oft hilft schon: gleiches Produkt an einem festen Platz, genauer zählen, Bruch abschreiben.</p>' +
+      (list.length ? '<table class="list"><tr><th>Produkt</th><th class="r">Schichten</th><th class="r">fehlt</th><th class="r">zu viel</th><th></th></tr>' + list.slice(0, 15).map(function (m) {
+        return '<tr><td><b>' + esc(m.name || pName(m.pid)) + '</b>' + (m.openIds.length ? '<br><small class="muted">' + m.openIds.length + '× schon am Anfang anders</small>' : '') + '</td><td class="r">' + m.ids.length + '</td>' +
+          '<td class="r">' + (m.missing ? m.missing + ' (' + eur(m.value) + ')' : '·') + '</td><td class="r">' + (m.surplus || '·') + '</td>' +
+          '<td class="r"><button class="btn small" data-a="diff-product" data-id="' + m.pid + '">Schichten</button></td></tr>';
+      }).join('') + '</table>' : '<p class="big-ok">✅ Nichts Auffälliges.</p>') + '</div>';
+  }
+  // Schichten hinter einer Zahl zeigen; info(sh) = was in dieser Schicht nicht gepasst hat
+  function shiftListBox(title, list, info) {
+    var shown = 20;
+    openModal({
+      wide: true,
+      render: function () {
+        return '<h2>' + esc(title) + '</h2><p class="muted sub">' + NEUTRAL + '</p><table class="list">' + list.slice(0, shown).map(function (sh) {
+          return '<tr><td>' + fmtDate(sh.start) + '<br><small class="muted">' + fmtTime(sh.start) + '–' + fmtTime(sh.end) + '</small></td><td>' + (info(sh) || '<span class="pill ok">stimmt</span>') + '</td>' +
+            '<td class="r"><button class="btn small" data-a="open" data-id="' + sh.id + '">Ansehen</button></td></tr>';
+        }).join('') + '</table>' + (list.length > shown ? '<button class="btn block" data-a="more">Mehr zeigen</button>' : '') +
+          '<button class="btn primary block" style="margin-top:12px" data-a="close">Schließen</button>';
+      },
+      on: {
+        open: function (el) { shiftDetail(el.getAttribute('data-id')); },
+        more: function () { shown += 20; renderModal(); },
+        close: function () { closeModal(); }
+      }
+    });
+  }
+  function productDiffs(pid) {
+    var from = L.rangeStart(ui.statRange, Date.now());
+    function row(sh) { var r = null; (sh.stock || []).forEach(function (s) { if (s[0] === pid) r = L.stockRow(s, priceOf); }); return r; }
+    var list = state.shifts.filter(function (sh) { var r = sh.start >= from && row(sh); return !!r && !!(r.variance || r.openDiff); }).reverse();
+    shiftListBox(pName(pid) + ': Abweichungen', list, function (sh) {
+      var r = row(sh);
+      return (r.variance ? 'Soll ' + r.expected + ', gezählt ' + r.counted + ' ' + qtyPill(r.variance) : '') + (r.openDiff ? (r.variance ? '<br>' : '') + '<small class="muted">Anfang: ' + r.openExpected + ' laut App, ' + r.open + ' gezählt</small>' : '');
+    });
   }
 
   // ------------------------------------------------------------------ Einkaufsliste
@@ -1588,14 +2346,14 @@
     list.items.forEach(function (i) {
       if (i.buy > 0) buy.push(i); else if (i.slow && list.enoughData) slow.push(i); else ok.push(i);
     });
-    var html = '';
+    var html = '', hide = !admin && teamOn(); // Schüler sollen vor dem Zählen nicht sehen, was da sein müsste
     if (!list.enoughData) html += '<p class="note">ℹ Noch wenig Daten (' + plural(list.salesDays, 'Verkaufstag', 'Verkaufstage') + '). Die Vorschläge werden genauer, je länger die App benutzt wird.</p>';
     if (buy.length) {
       html += '<div class="shop-list">' + buy.map(function (i) {
         var p = product(i.pid);
         return '<div class="shop-item"><div class="thumb">' + (p ? picHtml(p) : '') + '</div>' +
           '<div class="si-main"><b>' + esc(i.name) + '</b><small class="' + (i.stock <= 0 ? 'minus' : 'muted') + '">' +
-          (i.stock <= 0 ? 'Leer!' : 'Noch ' + i.stock + ' da · ' + daysText(i.daysLeft)) + '</small></div>' +
+          (i.stock <= 0 ? 'Leer!' : hide ? 'Wird knapp' : 'Noch ' + i.stock + ' da · ' + daysText(i.daysLeft)) + '</small></div>' +
           '<div class="si-buy"><b>' + buyText(i) + '</b>' + (i.costSum != null ? '<small class="muted">ca. ' + eur(i.costSum) + '</small>' : '') + '</div>' +
           (admin ? '<button class="btn small ok" data-a="bought" data-id="' + i.pid + '" data-q="' + i.buy + '">✔ Eingekauft</button>' : '') + '</div>';
       }).join('') + '</div>' +
@@ -1604,12 +2362,12 @@
     } else html += '<p class="big-ok">✅ Im Moment muss nichts gekauft werden.</p>';
     if (slow.length) {
       html += '<h3>😴 Verkauft sich kaum</h3><p class="muted">In 4 Wochen nichts verkauft: ' + slow.map(function (i) {
-        return '<b>' + esc(i.name) + '</b> (' + i.stock + ' da)';
+        return '<b>' + esc(i.name) + '</b>' + (hide ? '' : ' (' + i.stock + ' da)');
       }).join(', ') + '. Erstmal nicht nachkaufen – vielleicht billiger anbieten?</p>';
     }
     if (ok.length) {
       html += '<h3>👍 Genug da</h3><p class="muted">' + ok.map(function (i) {
-        return esc(i.name) + ' (' + i.stock + (i.daysLeft != null ? ', ' + daysText(i.daysLeft) : '') + ')';
+        return esc(i.name) + (hide ? '' : ' (' + i.stock + (i.daysLeft != null ? ', ' + daysText(i.daysLeft) : '') + ')');
       }).join(' · ') + '</p>';
     }
     return html;
@@ -1659,8 +2417,8 @@
     { text: '👆 Tippe auf ein Produkt – zum Beispiel auf das erste Bild.', target: '.grid .tile', done: function () { return cartQty() >= 1; } },
     { text: '➕ Der Kunde will noch eins. Tippe im Warenkorb auf ＋ (Plus).', target: '.qty [data-a="inc"]', done: function () { return cartQty() >= 2; } },
     { text: '💶 Jetzt tippe auf „Bezahlen“.', target: '#pay-btn', done: function () { return !!payInfo(); } },
-    { text: '💰 Der Kunde gibt dir einen Schein. Tippe auf „+5 €“.', target: '.quick [data-v="500"]', done: function () { var p = payInfo(); return !!p && p.given > 0 && p.given >= p.total; } },
-    { text: '✅ Grün = Rückgeld. Gib es dem Kunden. Dann tippe auf „Verkauf abschließen“.', target: '.modal [data-a="done"]', done: function () { return ui.practice.sold > 0; } }
+    { text: '💰 Tippe auf „+5 €“. Reicht das nicht? Tippe zum Üben auf „Passend“.', target: '.quick [data-v="500"]', done: function () { var p = payInfo(); return !!p && p.given > 0 && p.given >= p.total; } },
+    { text: '✅ Prüfe das Rückgeld. Tippe auf „Verkauf abschließen“. Warte auf „Gespeichert“, bevor du Ware und Rückgeld gibst.', target: '.modal [data-a="done"]', done: function () { return ui.practice.sold > 0; } }
   ];
   // aktueller Schritt = nach dem letzten erledigten (so klappt es auch, wenn jemand einen Schritt überspringt)
   function coachStep() {
@@ -1695,8 +2453,9 @@
     if (ui.cartOrder.length) { toast('Erst den Warenkorb abschließen oder leeren', 'bad'); return; }
     var real = state;
     state = JSON.parse(JSON.stringify(real)); // Kopie – das Original bleibt unberührt
+    state.team = { on: false, list: [], sec: {} }; // Übung braucht keine PIN und kennt keine Profile
     state.shift = { id: 'uebung', start: Date.now(), sellers: 'Übung', startCash: 0, cash: [], checks: [] };
-    state.products.forEach(function (p) { if (p.stock < 20) p.stock = 20; });
+    state.products.forEach(function (p) { if (p.stock < 20 || real.team.on) p.stock = 20; }); // mit Anmeldung keine echten Stückzahlen zeigen
     ui.practice = { real: real, sold: 0, finished: false, done: false, shown: false };
     ui.modals = []; renderModal();
     ui.cart = {}; ui.cartOrder = []; ui.flow = null; ui.view = 'sell';
@@ -1707,8 +2466,7 @@
     if (!p) return;
     state = p.real;
     ui.practice = null;
-    if (p.done) state.setup.practiced = true;
-    save();
+    if (p.done) commit(function () { state.setup.practiced = true; }, '');
     ui.modals = []; renderModal();
     ui.cart = {}; ui.cartOrder = []; ui.flow = null; ui.view = 'sell';
     render();
@@ -1720,7 +2478,7 @@
         return '<div style="text-align:center"><div class="big-emoji">🎉</div><h2>Geschafft!</h2>' +
           '<p>So geht ein Verkauf. Beim echten Verkauf ist es genau gleich.</p></div>' +
           '<div class="card" style="margin:12px 0"><b>So läuft eine echte Schicht:</b><ol class="steps">' +
-          '<li><b>▶ Schicht starten:</b> Namen eintragen und das Geld in der Kasse zählen.</li>' +
+          '<li><b>▶ Schicht starten:</b> ' + (ui.practice.real.team.on ? 'Mit der eigenen PIN anmelden.' : 'Eure Namen eintragen.') + ' Geld zählen und alle angezeigten Produkte zählen.</li>' +
           '<li><b>🛒 Verkaufen:</b> genau wie eben geübt.</li>' +
           '<li><b>⏹ Schicht beenden:</b> Geld zählen und die Produkte zählen.</li></ol></div>' +
           '<div class="btn-row"><button class="btn" data-a="practice-again" style="flex:1">🔁 Nochmal üben</button>' +
@@ -1743,25 +2501,29 @@
     openModal({
       wide: true,
       render: function () {
-        return '<h2>❓ Hilfe</h2><div class="help">' +
+        return '<h2>❓ Hilfe</h2>' + tutorialBtn() + '<div class="help">' +
           '<h3>🛒 So verkaufst du</h3><ol class="steps">' +
           '<li>Tippe auf das <b>Produkt</b>. Jedes Tippen = 1 Stück mehr.</li>' +
           '<li>Mehr oder weniger? Im Warenkorb auf <b>＋</b> oder <b>−</b> tippen. Viele Stück? Auf die <b>Zahl</b> tippen und eintippen.</li>' +
           '<li>Tippe auf <b>💶 Bezahlen</b>.</li>' +
           '<li>Tippe an, wie viel Geld der Kunde gibt (z. B. <b>+5 €</b>). Genau passend? Dann <b>Passend</b>.</li>' +
-          '<li>Die App zeigt das <b>Rückgeld in Grün</b>. Gib genau so viel zurück.</li>' +
-          '<li>Tippe auf <b>✔ Verkauf abschließen</b>. Fertig!</li></ol>' +
+          '<li>Prüfe das <b>Rückgeld in Grün</b>.</li>' +
+          '<li>Tippe auf <b>✔ Verkauf abschließen</b>. Warte auf „Gespeichert“. Gib dann Ware und Rückgeld heraus.</li></ol>' +
           '<h3>↩ Vertippt?</h3><p>Vor dem Bezahlen: mit <b>−</b> weniger machen oder <b>Leeren</b> tippen. Schon abgeschlossen? Sag Herrn Putz Bescheid – nur er kann einen Verkauf stornieren. Abgebrochene Warenkörbe sieht Herr Putz im Bericht.</p>' +
-          '<h3>▶ Schicht starten</h3><p>Namen aller Verkäufer eintragen. Dann das Geld in der Kasse zählen: Bei jeder Münze und jedem Schein auf die Zahl tippen und eintippen, wie viele es sind.</p>' +
-          '<h3>⏹ Schicht beenden</h3><p>Geld zählen, dann die Produkte zählen. Ehrlich zählen – die App vergleicht alles mit den Verkäufen.</p>' +
+          (teamOn() ? '<h3>▶ Schicht starten</h3><p>Jeder tippt auf den eigenen Namen und gibt die <b>eigene PIN</b> ein. Dann Geld und Ware zählen. So gehört ein alter Fehler nicht zu eurer Schicht.</p>' +
+            '<h3>⇄ Wechsel an der Kasse</h3><p>Oben links auf den <b>Namen</b> tippen: Kasse übergeben oder sperren. Der Nächste gibt seine PIN ein. Beim Verkaufen selbst braucht man keine PIN.</p>'
+            : '<h3>▶ Schicht starten</h3><p>Namen aller Verkäufer eintragen. Dann das Geld in der Kasse zählen: Bei jeder Münze und jedem Schein auf die Zahl tippen und eintippen, wie viele es sind.</p>') +
+          '<h3>⏹ Schicht beenden</h3><p>Geld zählen, dann die Produkte zählen. Ehrlich zählen – die App vergleicht alles mit den Verkäufen. Passt etwas nicht, ist das nicht schlimm: Herr Putz schaut mit euch nach.</p>' +
+          '<h3>💥 Etwas kaputt oder verschenkt?</h3><p>Sag Herrn Putz Bescheid. Er schreibt es ab, dann fehlt es später nicht.</p>' +
           '<h3>🛒 Einkaufsliste</h3><p>Auf dem Startbildschirm. Zeigt, was gekauft werden muss und ungefähr wie viel es kostet.</p>' +
-          '<h3>😵 Etwas klappt nicht?</h3><p>App schließen und neu öffnen – die Daten bleiben gespeichert. Sonst Herrn Putz holen.</p></div>' +
+          '<h3>😵 „NICHT gespeichert“?</h3><p>Lass die Kasse offen. Gib Ware und Rückgeld erst nach der Bestätigung heraus. Falls du schon etwas herausgegeben hast, sag es Herrn Putz. Starte keinen zweiten Verkauf.</p></div>' +
           '<div class="btn-row" style="margin-top:14px">' +
           (ui.practice ? '' : '<button class="btn primary" data-a="go-practice" style="flex:1">🎓 Übung starten</button>') +
           '<button class="btn" data-a="go-privacy" style="flex:1">🔒 Datenschutz</button>' +
           '<button class="btn" data-a="close" style="flex:1">Schließen</button></div>';
       },
       on: {
+        tutorial: showTutorial,
         'go-practice': function () { closeModal(); startPractice(); },
         'go-privacy': function () { showPrivacy(); },
         close: function () { closeModal(); }
@@ -1774,13 +2536,16 @@
       '<h3>Was wird gespeichert?</h3><ul class="steps">' +
       '<li>Produkte, Preise und Lagerbestand</li>' +
       '<li>Verkäufe: was, wann und wie viel – <b>keine Namen von Kunden</b></li>' +
-      '<li>Schichten: Namen der Verkäufer, gezähltes Geld und Differenzen</li>' +
-      '<li>Abgebrochene Warenkörbe und Kontrollen (nur für Herrn Putz)</li></ul>' +
-      '<h3>Wer sieht was?</h3><p>Schüler sehen den Verkauf, die Hilfe und die Einkaufsliste. Berichte, Statistik und Kassen-Differenzen sieht nur Herr Putz mit der PIN.</p>' +
+      '<li>Schichten: Namen der Verkäufer, gezähltes Geld, gezählte Ware und Differenzen</li>' +
+      '<li>Mit Anmeldung: wer wann an der Kasse angemeldet war und welche Verkäufe und Abbrüche in dieser Zeit waren</li>' +
+      '<li>PINs nur als Prüfwert – niemand kann sie ablesen, auch Herr Putz nicht</li>' +
+      '<li>Abgebrochene Warenkörbe, Kontrollen und Prüfungen (nur für Herrn Putz)</li></ul>' +
+      '<h3>Wer sieht was?</h3><p>Schüler sehen den Verkauf, die Hilfe und die Einkaufsliste. Zum Anmelden sieht man die Namen der Verkäufer. Berichte, Statistik und Differenzen sieht nur Herr Putz mit der PIN.</p>' +
+      '<h3>Was die Anmeldung nicht kann</h3><p>Sie zeigt, wer angemeldet war – nicht, wer etwas falsch gemacht hat. Es gibt keine Punkte und keine Rangliste. Die Daten liegen nur auf diesem Gerät; wer das entsperrte iPad lange in der Hand hat, könnte sie verändern.</p>' +
       '<h3>Internet</h3><p>Die App läuft ohne Internet. Nur beim ersten Öffnen und für Updates wird sie von GitHub Pages geladen – dabei sieht GitHub, wie bei jeder Webseite, die IP-Adresse. ' +
       'Die Foto-Suche im Admin-Bereich schickt nur den Suchbegriff an Open Food Facts.</p>' +
       '<h3>Löschen</h3><p>Admin → Einstellungen: alte Verkäufe löschen oder alles löschen. Die automatischen Sicherheitskopien lassen sich dort ebenfalls löschen.</p>' +
-      '<h3>Backups</h3><p>Backup-Dateien enthalten die Namen der Verkäufer (aber keine PIN). Bitte sicher aufbewahren und nicht herumschicken.</p>' +
+      '<h3>Backups</h3><p>Backup-Dateien enthalten die Namen der Verkäufer und die Schicht-Berichte (aber keine PINs). Bitte sicher aufbewahren und nicht herumschicken.</p>' +
       '<p class="muted">Tipp: Bei den Verkäufern reichen Vornamen.</p></div>');
   }
 
@@ -1820,9 +2585,8 @@
             out.push({ name: String(r.name || '').trim() || (out.length + 1) + '. Pause', from: r.from, to: r.to });
           }
           out.sort(function (a, b) { return L.parseHM(a.from) - L.parseHM(b.from); });
-          state.settings.breaks = out;
-          state.setup.breaksOk = true;
-          save(); closeModal(); render(); toast('Pausenzeiten gespeichert', 'ok');
+          if (!commit(function () { state.settings.breaks = out; state.setup.breaksOk = true; })) return;
+          closeModal(); render(); toast('Pausenzeiten gespeichert', 'ok');
         }
       }
     });
@@ -1911,7 +2675,7 @@
   function dailySnapshot() {
     if (ui.practice || !hasData()) return;
     if (state.lastSnap && dayKey(state.lastSnap) === dayKey(Date.now())) return;
-    snapshot('daily', 'Tägliche Kopie', function (ok) { if (ok) { state.lastSnap = Date.now(); save(); } });
+    snapshot('daily', 'Tägliche Kopie', function (ok) { if (ok) commit(function () { state.lastSnap = Date.now(); }, ''); });
   }
   function fillSnapList() {
     listSnaps(function (list) {
@@ -1928,34 +2692,66 @@
   // ------------------------------------------------------------------ Ereignisse
   var actions = {
     'start-shift': function () {
-      ui.flow = { sellers: '', counts: {} };
+      if (teamOn()) ui.flow = { team: true, step: 1, crew: [], counts: {}, stock: {}, ids: sellable().map(function (p) { return p.id; }) };
+      else ui.flow = { sellers: '', counts: {} };
       ui.view = 'start'; render();
     },
+    // Start mit Anmeldung
+    'crew': function (el) {
+      var pid = el.getAttribute('data-id'), f = ui.flow;
+      if (f.crew.some(function (c) { return c[0] === pid; })) { toast('Ist schon angemeldet'); return; }
+      sellerPin(pid, function () {
+        if (ui.flow !== f) return;
+        f.crew.push([pid, profile(pid).name, Date.now()]); render();
+      });
+    },
+    'team-next': function () {
+      var f = ui.flow, last = f.step === startSteps();
+      if (f.step === 1 && !f.crew.length) return;
+      if (f.step === 2 && !cashCounted(f)) return;
+      if (f.step === 3 && uncounted(f)) return;
+      if (!last) { f.step++; render(); return; }
+      confirmBox('Schicht starten?', 'An der Kasse: <b>' + esc(f.crew[0][1]) + '</b>' + (f.crew.length > 1 ? ' (dabei: ' + esc(f.crew.slice(1).map(function (c) { return c[1]; }).join(', ')) + ')' : '') +
+        '<br>Geld in der Kasse: <b>' + eur(cashFromCounts(f.counts)) + '</b>', 'Starten', startTeamShift);
+    },
+    'flow-back': function () { ui.flow.step--; render(); },
+    'operator': function () { operatorBox(); },
+    'sign-in': function (el) { signIn(el.getAttribute('data-id')); },
     'start-confirm': function () {
       var f = ui.flow;
+      if (teamOn()) return; // mit Anmeldung keine frei eingetippten Namen
       var sellers = String(f.sellers || '').trim();
       if (!sellers) { toast('Bitte Namen eintragen', 'bad'); var i = $('#sellers'); if (i) i.focus(); return; }
       var cash = cashFromCounts(f.counts);
       confirmBox('Schicht starten?', 'Verkäufer: <b>' + esc(sellers) + '</b><br>Geld in der Kasse: <b>' + eur(cash) + '</b>', 'Starten', function () {
-        state.shift = { id: uid(), start: Date.now(), sellers: sellers, startCash: cash, startExpected: state.cashExpected, cash: [] };
-        save(); ui.flow = null; ui.view = 'sell'; render();
+        if (!commit(function () { state.shift = { id: uid(), start: Date.now(), sellers: sellers, startCash: cash, startExpected: state.cashExpected, cash: [] }; })) return;
+        ui.flow = null; ui.view = 'sell'; render();
         toast('Schicht gestartet – viel Erfolg!', 'ok');
       });
     },
     'end-shift': function () {
       if (ui.cartOrder.length) { toast('Erst den Warenkorb abschließen oder leeren', 'bad'); return; }
-      ui.flow = { step: 1, counts: {}, stock: {} };
-      ui.view = 'end'; render();
+      openEnd(false);
+    },
+    'admin-end': function () { // Herr Putz schließt selbst ab, z. B. wenn alle schon weg sind
+      var own = cartOwner(), v = cartValue(ui.cart, ui.cartOrder);
+      if (!v.n) { openEnd(true); return; }
+      confirmBox('Offenen Warenkorb leeren?', (own ? '<b>' + esc(own.n) + '</b> hat' : 'Es sind') + ' noch ' + v.n + ' Artikel (' + eur(v.amt) + ') im Warenkorb. Er wird geleert und steht im Bericht.', 'Leeren und weiter', function () {
+        if (!logCancel('clear', v, ui.cartOp, 'a')) return;
+        clearCart(); persistCart(); openEnd(true);
+      });
     },
     'end-next': function () {
+      if (accShift() && !cashCounted(ui.flow)) return;
       var cash = cashFromCounts(ui.flow.counts);
       confirmBox('Geld fertig gezählt?', 'Gezählt: <b>' + eur(cash) + '</b><br>Bitte nochmal prüfen – danach kann das nicht mehr geändert werden.', 'Stimmt so', function () {
-        if (state.settings.requireStockCount && sellable().length) { ui.flow.step = 2; render(); }
+        if (ui.flow.ids.length) { ui.flow.step = 2; render(); }
         else finishShift();
       });
     },
     'end-back': function () { ui.flow.step = 1; render(); },
     'end-finish': function () {
+      if (uncounted(ui.flow)) return;
       confirmBox('Schicht abschließen?', 'Alles gezählt? Danach wird die Schicht beendet.', 'Abschließen', finishShift);
     },
     'flow-cancel': function () { ui.flow = null; ui.view = 'sell'; render(); },
@@ -1969,7 +2765,7 @@
     'stockcount': function (el) {
       var id = el.getAttribute('data-id');
       numpad({
-        title: pName(id) + ' – wie viele sind noch da?', value: ui.flow.stock[id] || 0,
+        title: pName(id) + ' – wie viele sind ' + (ui.flow.team ? '' : 'noch ') + 'da?', value: ui.flow.stock[id], required: true,
         onOk: function (v) { ui.flow.stock[id] = v; render(); }
       });
     },
@@ -1983,7 +2779,7 @@
       numpad({ title: 'Anzahl ' + pName(id), value: ui.cart[id] || 0, onOk: function (v) { setQty(id, v); } });
     },
     'cart-clear': function () {
-      if (ui.cartOrder.length) { var v = cartValue(ui.cart, ui.cartOrder); logCancel('clear', v.amt, v.n); }
+      if (ui.cartOrder.length && !logCancel('clear', cartValue(ui.cart, ui.cartOrder), ui.op)) return;
       clearCart();
     },
     'pay': function () { if (ui.cartOrder.length) openPay(); },
@@ -1993,10 +2789,11 @@
     },
     'admin-exit': function () { ui.view = 'sell'; ui.pinAlert = null; render(); },
     'pin-alert-ok': function () { ui.pinAlert = null; render(); },
-    'setup-hide': function () { state.setup.hidden = true; save(); render(); },
+    'setup-hide': function () { if (commit(function () { state.setup.hidden = true; })) render(); },
 
     // Hilfe, Übung, Datenschutz, Einkaufsliste
     'help': function () { showHelp(); },
+    'tutorial': showTutorial,
     'privacy': function () { showPrivacy(); },
     'practice': function () { startPractice(); },
     'practice-stop': function () { endPractice(); },
@@ -2016,10 +2813,9 @@
       confirmBox('Fertig gezählt?', 'Gezählt: <b>' + eur(cash) + '</b>', 'Ergebnis anzeigen', function () {
         if (!state.shift) { ui.flow = null; ui.view = 'admin'; render(); return; }
         var c = L.spotCheck(state.shift, state.sales, cash, Date.now());
-        state.shift.checks = state.shift.checks || [];
-        state.shift.checks.push(c);
-        logMove({ type: 'check', amt: c.diff });
-        save(); ui.flow = null; ui.view = 'admin'; ui.adminTab = 'overview'; render();
+        c.o = 'a';
+        if (!commit(function () { state.shift.checks = (state.shift.checks || []).concat([c]); adminMove({ type: 'check', amt: c.diff }); })) return;
+        ui.flow = null; ui.view = 'admin'; ui.adminTab = 'overview'; render();
         infoBox('🔎 Ergebnis der Kontrolle', checkResultHtml(c));
       });
     },
@@ -2045,17 +2841,14 @@
       numpad({
         title: pName(id) + ': Wie viele Stück wurden gekauft?', value: +el.getAttribute('data-q') || 0,
         onOk: function (v) {
-          if (!v) return;
-          product(id).stock += v;
-          logMove({ type: 'in', pid: id, qty: v, note: 'Einkauf' });
-          save(); render(); toast('+' + v + ' ' + pName(id) + ' im Lager', 'ok');
+          if (v) addStock(id, v, 'Einkauf');
         }
       });
     },
     'coverdays': function () {
       numpad({
         title: 'Einkauf soll für wie viele Verkaufstage reichen?', value: state.settings.coverDays || 5,
-        onOk: function (v) { state.settings.coverDays = Math.max(1, Math.min(60, v || 5)); save(); render(); }
+        onOk: function (v) { if (commit(function () { state.settings.coverDays = Math.max(1, Math.min(60, v || 5)); })) render(); }
       });
     },
 
@@ -2067,12 +2860,7 @@
         snapshot('restore', 'Vor „Kopie laden“', function () {
           loadSnap(id, function (rec) {
             if (!rec) { toast('Kopie nicht gefunden', 'bad'); return; }
-            clearAllStorage();
-            state = JSON.parse(rec.data);
-            normalize();
-            var imgs = rec.images || {};
-            for (var k in imgs) setImg(k, imgs[k]);
-            save(); ui.cart = {}; ui.cartOrder = []; render(); toast('Kopie geladen', 'ok');
+            if (replaceState(keepAuth(JSON.parse(rec.data)), rec.images)) afterLoad('Kopie geladen');
           });
         });
       }, true);
@@ -2094,10 +2882,7 @@
       numpad({
         title: pName(id) + ': Wie viele Stück kommen dazu?', value: 0,
         onOk: function (v) {
-          if (!v) return;
-          product(id).stock += v;
-          logMove({ type: 'in', pid: id, qty: v });
-          save(); render(); toast('+' + v + ' ' + pName(id), 'ok');
+          if (v) addStock(id, v);
         }
       });
     },
@@ -2107,13 +2892,56 @@
       numpad({
         title: p.name + ': Wie viele sind wirklich da?', hint: 'Laut App: ' + p.stock, value: p.stock,
         onOk: function (v) {
-          var d = v - p.stock;
-          if (!d) return;
-          p.stock = v;
-          logMove({ type: 'fix', pid: id, qty: d });
-          save(); render(); toast('Bestand korrigiert', 'ok');
+          var d = v - product(id).stock;
+          var ok = commit(function () {
+            var q = product(id);
+            q.stock = v; q.cnt = Date.now(); // auch „stimmt genau“ ist eine Zählung
+            if (d) { adminMove({ type: 'fix', pid: id, qty: d }); if (state.shift) L.addFix(state.shift, id, q.name, d); }
+          });
+          if (ok) { render(); toast(d ? 'Bestand korrigiert' : 'Bestand stimmt', 'ok'); }
         }
       });
+    },
+    'stock-waste': function (el) { wasteStock(el.getAttribute('data-id')); },
+
+    // Team
+    'team-add': function () { addProfile(); },
+    'team-rename': function (el) {
+      var id = el.getAttribute('data-id'), old = profile(id).name;
+      nameBox('Name ändern', old, nameTaken(id), function (name) {
+        if (name !== old && commit(function () { profile(id).name = name; teamLog('Verkäufer umbenannt: ' + old + ' → ' + name); })) { render(); toast('Gespeichert', 'ok'); }
+      });
+    },
+    'team-pin': function (el) {
+      var id = el.getAttribute('data-id'), name = profile(id).name;
+      teamPin(name, function (cred) {
+        if (!commit(function () { profile(id).cred = cred; delete state.team.sec[id]; teamLog('Neue PIN für ' + name); })) return;
+        render(); toast('Neue PIN für ' + name + ' gespeichert', 'ok');
+      });
+    },
+    'team-active': function (el) { var id = el.getAttribute('data-id'); setProfileActive(id, !profile(id).active); },
+    'team-on': function () {
+      if (!AUTH.available() || !state.adminCred || !readyTeam().length) return;
+      confirmBox('Anmeldung einschalten?', 'Ab der nächsten Schicht kann nur noch verkaufen, wer ein Profil mit PIN hat. Am Anfang und Ende wird gezählt.', 'Einschalten', function () {
+        if (commit(function () { state.team.on = true; teamLog('Anmeldung mit PIN eingeschaltet'); })) { render(); toast('Anmeldung ist an', 'ok'); }
+      });
+    },
+    'team-off': function () {
+      if (accShift()) { toast('Erst die offene Schicht beenden', 'bad'); return; }
+      confirmBox('Anmeldung ausschalten?', 'Dann kann wieder jeder ohne PIN eine Schicht starten und einen beliebigen Namen eintippen. Alte Berichte bleiben.', 'Ausschalten', function () {
+        if (commit(function () { state.team.on = false; teamLog('Anmeldung mit PIN ausgeschaltet'); })) render();
+      }, true);
+    },
+
+    // Berichte
+    'activity': function (el) { activityBox(el.getAttribute('data-id')); },
+    'issues-all': function () { ui.adminTab = 'shifts'; ui.shiftFilter = 'open'; ui.shiftShown = 20; render(); },
+    'shift-filter': function (el) { ui.shiftFilter = el.getAttribute('data-v'); ui.shiftShown = 20; render(); },
+    'shift-more': function () { ui.shiftShown += 20; render(); },
+    'diff-product': function (el) { productDiffs(el.getAttribute('data-id')); },
+    'diff-week': function (el) {
+      var k = el.getAttribute('data-k');
+      shiftListBox('Woche ab ' + fmtDay(k), state.shifts.filter(function (sh) { return L.weekKey(sh.start) === k; }).reverse(), issueText);
     },
     'void': function (el) { voidSale(el.getAttribute('data-id')); },
     'cash-out': function () { cashMove(-1); },
@@ -2121,11 +2949,11 @@
     'fx-level': function (el) {
       var v = el.getAttribute('data-v');
       if (v === 'auto') fx('remeasure'); // bewusst „Automatisch“ gewählt → neu messen
-      state.settings.fx = v; save(); render();
+      if (commit(function () { state.settings.fx = v; })) render();
     },
-    'toggle': function (el) { var k = el.getAttribute('data-k'); state.settings[k] = !state.settings[k]; save(); render(); },
+    'toggle': function (el) { var k = el.getAttribute('data-k'); if (commit(function () { state.settings[k] = !state.settings[k]; })) render(); },
     'lowstock': function () {
-      numpad({ title: 'Warnung ab wie vielen Stück?', value: state.settings.lowStock, onOk: function (v) { state.settings.lowStock = v; save(); render(); } });
+      numpad({ title: 'Warnung ab wie vielen Stück?', value: state.settings.lowStock, onOk: function (v) { if (commit(function () { state.settings.lowStock = v; })) render(); } });
     },
     'pin': function () { changePin(); },
     'export': function () { exportBackup(); },
@@ -2136,8 +2964,7 @@
       if (!n) { toast('Keine Verkäufe älter als 90 Tage'); return; }
       confirmBox('Alte Verkäufe löschen?', plural(n, 'Verkauf', 'Verkäufe') + ' älter als 90 Tage werden gelöscht. Die Schicht-Berichte bleiben. <b>Vorher ein Backup machen!</b>', 'Löschen', function () {
         snapshot('purge', 'Vor „Alte Verkäufe löschen“', function () {
-          state.sales = state.sales.filter(function (s) { return s.t >= limit; });
-          save(); render(); toast('Gelöscht');
+          if (commit(function () { state.sales = state.sales.filter(function (s) { return s.t >= limit; }); })) { render(); toast('Gelöscht'); }
         });
       }, true);
     },
@@ -2145,8 +2972,8 @@
       confirmBox('Wirklich ALLES löschen?', 'Alle Produkte, Verkäufe, Schichten und Fotos werden gelöscht. Das kann nicht rückgängig gemacht werden!', 'Alles löschen', function () {
         confirmBox('Ganz sicher?', 'Letzte Warnung. (Eine Sicherheitskopie wird vorher gespeichert.)', 'Ja, alles löschen', function () {
           snapshot('reset', 'Vor „Alles löschen“', function () {
-            clearAllStorage(); state = defaultState(); save();
-            ui.cart = {}; ui.cartOrder = []; ui.view = 'sell'; render(); toast('Alles gelöscht');
+            if (!replaceState(defaultState(), null)) return;
+            ui.view = 'sell'; render(); toast('Alles gelöscht');
           });
         }, true);
       }, true);
@@ -2154,6 +2981,10 @@
   };
 
   function moveProduct(id, dir) {
+    var ok = commit(function () { swapProduct(id, dir); });
+    if (ok) render();
+  }
+  function swapProduct(id, dir) {
     var arr = state.products;
     var idx = -1;
     for (var i = 0; i < arr.length; i++) if (arr[i].id === id) idx = i;
@@ -2161,7 +2992,6 @@
     while (j >= 0 && j < arr.length && arr[j].deleted) j += dir;
     if (idx < 0 || j < 0 || j >= arr.length) return;
     var t = arr[idx]; arr[idx] = arr[j]; arr[j] = t;
-    save(); render();
   }
 
   function findAction(el, stop) {
@@ -2171,6 +3001,12 @@
     }
     return null;
   }
+
+  // Diese Aktionen gibt es nur im Admin-Bereich – auch dann, wenn ein Knopf davon mal woanders auftaucht
+  var ADMIN_ONLY = {};
+  ('tab shift-detail prod-new prod-catalog prod-edit prod-up prod-down stock-in stock-fix stock-waste bought coverdays void cash-out cash-in fx-level toggle lowstock pin export import ' +
+    'purge reset breaks spot-check snap-restore snaps-clear team-add team-rename team-pin team-active team-on team-off activity issues-all shift-filter shift-more diff-product diff-week admin-end')
+    .split(' ').forEach(function (a) { ADMIN_ONLY[a] = true; });
 
   document.addEventListener('click', function (e) {
     var coach = $('#coach');
@@ -2189,7 +3025,8 @@
     if (m) return;
     var a = findAction(e.target, document);
     if (!a || a.disabled) return;
-    var f = actions[a.getAttribute('data-a')];
+    var name = a.getAttribute('data-a'), f = actions[name];
+    if (ADMIN_ONLY[name] && ui.view !== 'admin') return;
     if (f) f(a);
   });
 
@@ -2209,7 +3046,7 @@
   function touched() { lastActivity = Date.now(); }
   ['touchstart', 'mousedown', 'keydown'].forEach(function (ev) { document.addEventListener(ev, touched, true); });
   setInterval(function () {
-    if ((ui.view === 'admin' || ui.view === 'check') && Date.now() - lastActivity >= AUTO_LOCK_MS) {
+    if ((ui.view === 'admin' || ui.view === 'check' || (ui.view === 'end' && ui.flow && ui.flow.admin)) && Date.now() - lastActivity >= AUTO_LOCK_MS) {
       ui.modals = []; renderModal();
       ui.flow = null; ui.view = 'sell'; ui.pinAlert = null;
       render();
@@ -2238,6 +3075,7 @@
   // ------------------------------------------------------------------ Start
   load();
   fx('init', state.settings.fx);
+  if (accShift() && openSession()) commit(function () { endSession('r'); }, ''); // nach dem Neuladen neu anmelden
   checkLostCart();
   render();
   dailySnapshot();

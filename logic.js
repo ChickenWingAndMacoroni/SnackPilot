@@ -104,18 +104,161 @@
     };
   }
 
-  // Verlust pro Schicht = fehlendes Geld (nur Minus) + Wert der fehlenden Ware
+  // ---------------------------------------------------------------- Abgleich von Ware und Geld pro Schicht
+  // Zeile in shift.stock. Alte Berichte haben nur die ersten 3 Werte:
+  // [Produkt, Soll, gezählt (null = nicht gezählt), Name, Preis, Anfang, Anfang laut App (null = neu), Anfang gezählt 1/0,
+  //  Ware rein, Korrekturen, Abschreibungen, verkauft]
+  function stockRow(s, priceOf) {
+    var counted = s[2] == null ? null : s[2], v = counted == null ? null : counted - s[1];
+    var price = s[4] != null ? s[4] : priceOf ? priceOf(s[0]) : 0;
+    var full = s.length > 5;
+    return {
+      pid: s[0], expected: s[1], counted: counted, name: s[3] == null ? null : s[3], price: price, full: full,
+      open: full ? s[5] : null, openExpected: full ? s[6] : null, openCounted: full && !!s[7],
+      openDiff: full && s[7] && s[6] != null ? s[5] - s[6] : 0,
+      inn: full ? s[8] : 0, corr: full ? s[9] : 0, waste: full ? s[10] : 0, sold: full ? s[11] : 0,
+      variance: v, missing: v < 0 ? -v : 0, value: v < 0 ? -v * price : 0
+    };
+  }
+
+  // Lagerbewegungen einer Schicht pro Produkt. Zählungen (open/count) sind keine Bewegungen.
+  function stockFlow(moves, shiftId) {
+    var map = {};
+    (moves || []).forEach(function (m) {
+      if (m.s !== shiftId || !m.pid || !m.qty) return;
+      var k = m.type === 'in' ? 'inn' : m.type === 'waste' ? 'waste' : m.type === 'fix' || m.type === 'back' ? 'corr' : null;
+      if (!k) return;
+      var f = map[m.pid] || (map[m.pid] = { inn: 0, corr: 0, waste: 0 });
+      f[k] += k === 'waste' ? -m.qty : m.qty;
+    });
+    return map;
+  }
+
+  // Bestand während der Schicht von Hand korrigiert: sh.fix = [[Produkt, Name, wie oft, Stück weniger, Stück mehr]].
+  // Steht an der Schicht selbst: −5 und +5 verstecken sich nicht gegenseitig, und nichts fehlt, wenn alte Bewegungen gekürzt werden.
+  function addFix(sh, pid, name, qty) {
+    var list = sh.fix || (sh.fix = []), f = null;
+    list.forEach(function (x) { if (x[0] === pid) f = x; });
+    if (!f) { f = [pid, name, 0, 0, 0]; list.push(f); }
+    f[1] = name; f[2]++; f[qty < 0 ? 3 : 4] += Math.abs(qty);
+  }
+
+  // Was muss am Ende gezählt werden? Alles, was am Anfang gezählt wurde, jetzt verkauft wird oder sich bewegt hat –
+  // auch wenn es während der Schicht ausgeblendet wurde.
+  function trackedProducts(sh, products, flow, sold) {
+    var open = {};
+    (sh.open || []).forEach(function (o) { open[o[0]] = o; });
+    return products.filter(function (p) {
+      if (p.deleted) return false;
+      return p.active || (open[p.id] && open[p.id][3]) || !!flow[p.id] || !!sold[p.id];
+    });
+  }
+
+  // Soll = Anfang + Ware rein + Korrekturen − Abschreibungen − verkauft (ohne Stornos). counts: { pid: gezählt }
+  function reconcile(sh, products, moves, sold, counts) {
+    var flow = stockFlow(moves, sh.id), open = {};
+    (sh.open || []).forEach(function (o) { open[o[0]] = o; });
+    return trackedProducts(sh, products, flow, sold).map(function (p) {
+      var o = open[p.id], f = flow[p.id] || { inn: 0, corr: 0, waste: 0 }, n = sold[p.id] || 0;
+      var counted = !!o && o[2] != null;
+      var start = !o ? 0 : counted ? o[2] : o[1];
+      var c = counts[p.id];
+      return [p.id, start + f.inn + f.corr - f.waste - n, c == null ? null : c, p.name, p.price,
+        start, o ? o[1] : null, counted ? 1 : 0, f.inn, f.corr, f.waste, n];
+    });
+  }
+
+  // Alles, was an einer abgeschlossenen Schicht noch erklärt werden muss
+  function shiftIssues(sh, priceOf) {
+    var rows = (sh.stock || []).map(function (s) { return stockRow(s, priceOf); });
+    var r = {
+      cash: sh.diff || 0,
+      openCash: sh.startExpected != null ? sh.startCash - sh.startExpected : 0,
+      goods: rows.filter(function (x) { return !!x.variance; }),
+      openGoods: rows.filter(function (x) { return !!x.openDiff; }),
+      uncounted: rows.filter(function (x) { return x.counted == null; }),
+      // eigener Grund zum Nachsehen: zählt nie als fehlende Ware, auch wenn die Schlusszählung passt
+      fixes: (sh.fix || []).map(function (f) { return { pid: f[0], name: f[1], count: f[2], down: f[3], up: f[4] }; }),
+      countedVoids: sh.countedVoids || [],
+      missing: 0, surplus: 0, value: 0, fixCount: 0, fixDown: 0, fixUp: 0
+    };
+    r.goods.forEach(function (x) { r.missing += x.missing; r.surplus += Math.max(0, x.variance); r.value += x.value; });
+    r.fixes.forEach(function (f) { r.fixCount += f.count; r.fixDown += f.down; r.fixUp += f.up; });
+    r.any = !!(r.cash || r.openCash || r.goods.length || r.openGoods.length || r.uncounted.length || r.fixes.length || r.countedVoids.length);
+    return r;
+  }
+  // 'ok' = nichts offen, 'open' = noch prüfen, 'done' = geprüft und geklärt, 'old' = Bericht von vor diesem Update
+  function reviewState(sh) {
+    var rev = sh.rev;
+    if (rev && rev.length) return rev[rev.length - 1].res === 'done' ? 'done' : 'open';
+    if (!shiftIssues(sh).any) return 'ok';
+    return rev ? 'open' : 'old';
+  }
+
+  // Produkte, bei denen in mindestens 2 Schichten etwas nicht gepasst hat (Anfangs-Zählung getrennt)
+  function repeatDiffs(shifts, priceOf) {
+    var map = {};
+    shifts.forEach(function (sh) {
+      (sh.stock || []).forEach(function (s) {
+        var r = stockRow(s, priceOf);
+        if (!r.variance && !r.openDiff) return;
+        var m = map[r.pid] || (map[r.pid] = { pid: r.pid, name: r.name, ids: [], openIds: [], missing: 0, surplus: 0, value: 0 });
+        if (r.name) m.name = r.name;
+        if (r.openDiff) m.openIds.push(sh.id);
+        if (r.variance) { m.ids.push(sh.id); m.missing += r.missing; m.surplus += Math.max(0, r.variance); m.value += r.value; }
+      });
+    });
+    return Object.keys(map).map(function (k) { return map[k]; })
+      .filter(function (m) { return m.ids.length > 1 || m.openIds.length > 1; })
+      .sort(function (a, b) { return b.ids.length - a.ids.length || b.value - a.value || b.openIds.length - a.openIds.length; });
+  }
+
+  // Ablauf einer Schicht, der Reihe nach – aus den vorhandenen Aufzeichnungen zusammengesetzt, nichts doppelt gespeichert.
+  // who: Name, 'Herr Putz' oder '' = damals nicht aufgezeichnet (wird nicht geraten)
+  function activity(sh, data) {
+    var out = [], ses = sh.ses || [], end = sh.end || Infinity;
+    function who(o) { return o === 'a' ? 'Herr Putz' : o != null && ses[o] ? ses[o].n : ''; }
+    function add(t, k, w, x) { x = x || {}; x.t = t; x.k = k; x.who = w; x.i = out.length; out.push(x); }
+    (sh.crew || []).forEach(function (c) { add(c[2], 'join', c[1]); });
+    add(sh.start, 'start', who(0), { amt: sh.startCash });
+    ses.forEach(function (e, i) {
+      if (i) add(e.a, 'in', e.n, { take: e.tk || null });
+      if (e.b && e.w !== 'e') add(e.b, 'out', e.n, { why: e.w });
+    });
+    data.sales.forEach(function (s) {
+      if (s.s !== sh.id) return;
+      add(s.t, 'sale', who(s.o), { items: s.i, amt: s.tot, id: s.id });
+      if (s.voided) add(s.voided, 'void', who(s.vo), { items: s.i, amt: s.tot, id: s.id });
+    });
+    (data.cancels || []).forEach(function (c) {
+      if (c.s !== sh.id) return;
+      // Fremder Warenkorb (h): o = wem er gehörte, by = wer ihn geleert hat. Ohne by wurde das damals nicht aufgezeichnet.
+      add(c.t, 'cancel', who(c.h ? c.by : c.o), { type: c.type, items: c.i || null, n: c.n, amt: c.amt, hand: !!c.h, owner: c.h ? who(c.o) : '', swap: !!c.h && c.by != null && c.by !== 'a' });
+    });
+    (data.moves || []).forEach(function (m) {
+      if (m.s !== sh.id && !(m.s == null && m.t >= sh.start && m.t <= end)) return;
+      if (m.type === 'void' || m.type === 'cash' || m.type === 'check' || m.type === 'count' || m.type === 'team') return; // steht schon an anderer Stelle
+      add(m.t, 'move', who(m.o), { type: m.type, pid: m.pid, qty: m.qty, from: m.from, to: m.to, note: m.note });
+    });
+    (sh.cash || []).forEach(function (c) { add(c.t, 'cash', who(c.o), { amt: c.amt }); });
+    (sh.checks || []).forEach(function (c) { add(c.t, 'check', who(c.o), { amt: c.diff }); });
+    if (sh.end) add(sh.end, 'end', who(sh.by), { amt: sh.counted });
+    (sh.rev || []).forEach(function (r) { add(r.t, 'review', 'Herr Putz', { res: r.res, note: r.note }); });
+    return out.sort(function (a, b) { return a.t - b.t || a.i - b.i; });
+  }
+
+  // Fehlbetrag pro Schicht = fehlendes Geld (nur Minus) + Wert der fehlenden Ware (Preis vom Tag der Zählung, wenn bekannt)
   function shiftLoss(sh, priceOf) {
     var goods = 0, items = 0;
     (sh.stock || []).forEach(function (s) {
-      var missing = s[1] - s[2];
-      if (missing > 0) { items += missing; goods += missing * priceOf(s[0]); }
+      var r = stockRow(s, priceOf);
+      items += r.missing; goods += r.value;
     });
     var cashLoss = sh.diff < 0 ? -sh.diff : 0;
     return { cashLoss: cashLoss, goods: goods, items: items, loss: cashLoss + goods };
   }
 
-  function theftTrend(shifts, priceOf) {
+  function diffTrend(shifts, priceOf) {
     var list = shifts.slice().sort(function (a, b) { return a.start - b.start; });
     var map = {}, losses = [];
     list.forEach(function (sh) {
@@ -234,10 +377,10 @@
     var until = (sec && sec.until) || 0;
     return until > now ? { locked: true, wait: until - now } : { locked: false, wait: 0 };
   }
-  function pinFailed(sec, now) {
+  function pinFailed(sec, now, lockMs) {
     sec = sec || {};
     var s = { fails: (sec.fails || 0) + 1, until: sec.until || 0, log: (sec.log || []).concat([now]).slice(-50) };
-    if (s.fails >= PIN_MAX) { s.fails = 0; s.until = now + PIN_LOCK; }
+    if (s.fails >= PIN_MAX) { s.fails = 0; s.until = now + (lockMs || PIN_LOCK); }
     return s;
   }
   function pinSucceeded(sec) {
@@ -287,7 +430,9 @@
   return {
     DAY: DAY, pad: pad, dayKey: dayKey, weekKey: weekKey, parseHM: parseHM,
     breakIndex: breakIndex, salesInRange: salesInRange, rangeStart: rangeStart, statsFor: statsFor,
-    shiftLoss: shiftLoss, theftTrend: theftTrend, shoppingList: shoppingList,
+    stockRow: stockRow, addFix: addFix, stockFlow: stockFlow, trackedProducts: trackedProducts, reconcile: reconcile,
+    shiftIssues: shiftIssues, reviewState: reviewState, repeatDiffs: repeatDiffs, activity: activity,
+    shiftLoss: shiftLoss, diffTrend: diffTrend, shoppingList: shoppingList,
     cancelSummary: cancelSummary, shiftSummary: shiftSummary, spotCheck: spotCheck,
     costFromPack: costFromPack, backupDue: backupDue,
     pinStatus: pinStatus, pinFailed: pinFailed, pinSucceeded: pinSucceeded,
